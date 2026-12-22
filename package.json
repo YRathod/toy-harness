@@ -1,0 +1,16 @@
+{
+  "name": "my-harness",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/cli.js",
+    "model:serve": "\"C:/dev/github/model-training/.venv/Scripts/python.exe\" server/qwen_server.py",
+    "test": "npm run build && node dist/main.js"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "typescript": "^5.9.3"
+  }
+}

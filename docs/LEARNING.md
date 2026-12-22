@@ -1,0 +1,74 @@
+# Coding Agent Harness: Learning Notes
+
+Based on [How to Build a Coding Agent Harness](https://tej.as/blog/how-to-build-a-coding-agent-harness).
+
+Current stage: **Step 2.5**, using local **Qwen2.5-7B-Instruct** for coding and **Sarvam Prism** for discovery classification.
+
+## Roadmap
+
+- **Step 0 — Memory:** keep conversation messages in an array.
+- **Step 1 — Agent loop:** let the model request `read_file`; execute it and return the result.
+- **Step 2 — Coding tools:** add `list_files`, `write_file`, `edit_file`, and `bash`.
+- **Step 2.5 — Discovery:** [route requests and gate final answers with Sarvam Prism](STEP-2.5-discovery.md).
+- **Step 3 — Safety:** approval gates and step/token budgets.
+- **Step 4 — Context:** truncate tool output, compact history, and track usage.
+- **Step 5 — Phases:** give independent subtasks fresh contexts and short handoffs.
+- **Step 6 — Local provider:** swap the model without changing the harness.
+- **Step 7 — Other domains:** reuse the loop with a different tool registry.
+- **Step 8 — Service:** add persistent sessions and streamed events.
+
+## Step 0: What We Learned
+
+- The model is stateless between calls; the harness-owned message array is its short-term memory.
+- Restarting the process clears that memory.
+- The system prompt shapes behavior but does not provide access to code, files, or logs.
+- Without file access, the model may generate instructions or invent project details instead of admitting uncertainty.
+- Logging the complete request and response is essential for understanding behavior.
+
+## Step 1: What We Learned
+
+The agent loop is:
+
+```text
+messages → model → tool call → harness executes → tool result → model → answer
+```
+
+- Tool calls are optional model output. Empty `toolCalls` means the harness receives a final answer and executes nothing.
+- `read_file` requires an exact path. It works well for tasks such as `Read package.json and explain the scripts`.
+- Broad requests such as `explain this codebase` are unreliable without `list_files` for discovering paths.
+- A model can ignore available tools and hallucinate. Prompt instructions reduce this risk but cannot eliminate it.
+- Tool errors must be returned to the model so it can recover or explain the failure.
+- Coding-specialist models may improve output quality, but they still need harness-provided context and capabilities.
+
+## Step 2: What We Learned
+
+- `list_files` enables directory discovery before choosing which files to read.
+- The registry keeps tool specifications and executable functions together.
+- Multiple tool calls in one model response are executed sequentially by the harness.
+- `edit_file` rejects ambiguous replacements unless `old_text` occurs exactly once.
+- Write and shell tools allow real project changes and test execution; Step 3 adds approval gates and budgets.
+
+## Step 2.5: What We Learned
+
+- Empty `toolCalls` marks a candidate answer; project answers also need an evidence-readiness check.
+- Sarvam Prism routes requests as `general`, `project`, or `unclear` and scores answerability, grounding, and clarification.
+- Successful tool results become bounded evidence excerpts; failed calls remain visible to Qwen without counting as evidence.
+- Incomplete candidates trigger discovery feedback, ambiguity triggers clarification, and a retry limit forces a bounded final response.
+- Classifier calls use selective context and have separate request/response logs. Qwen history compaction remains a Step 4 task.
+
+## Context Management
+
+Every Step 1 model call resends the conversation, including previous tool output. This becomes expensive as history grows.
+
+Use two separate data flows:
+
+```text
+Full transcript → storage for logs, auditing, and replay
+Selective context → summary + current task + relevant excerpts → model
+```
+
+Step 4 adds truncation and compaction. Step 5 isolates independent work into fresh phases. Keep each tool call and its result together when pruning context.
+
+## Next Experiment
+
+Add Step 3 approval gates for `write_file`, `edit_file`, and `bash`, plus step and token budgets. Verify that a denied write returns an error to the model without changing the file.

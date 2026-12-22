@@ -1,0 +1,9 @@
+node_modules/
+dist/
+backup/
+run/
+%LocalAppData%/
+*.log
+.env
+.env.*
+!.env.example
