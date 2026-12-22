@@ -7,3 +7,11 @@ run/
 .env
 .env.*
 !.env.example
+*.key
+*.pem
+*.pfx
+*.p12
+*-key.txt
+auth.json
+credentials*.json
+secrets*.json
