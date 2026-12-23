@@ -38,6 +38,10 @@ export interface Completion {
   text: string;
   toolCalls: ToolCall[];
   usage: TokenUsage;
+  malformed?: {
+    message: string;
+    rawText: string;
+  };
 }
 
 export interface ChatProvider {

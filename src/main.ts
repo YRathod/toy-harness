@@ -1,6 +1,9 @@
 import { agentTests } from "./agent-tests.js";
 import { assertEqual, runTests, type TestCase } from "./harness.js";
+import { promptTests } from "./prompt-tests.js";
+import { providerTests } from "./provider-tests.js";
 import { SarvamProvider } from "./sarvam-provider.js";
+import { toolTests } from "./tools-tests.js";
 import type { ClassifierContext } from "./types.js";
 
 const classifierContext: ClassifierContext = {
@@ -32,6 +35,9 @@ function add(a: number, b: number): number {
 
 const tests: TestCase[] = [
   ...agentTests,
+  ...toolTests,
+  ...providerTests,
+  ...promptTests,
   {
     name: "adds two positive numbers",
     run: () => {
@@ -73,7 +79,11 @@ const tests: TestCase[] = [
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
       };
-      const provider = new SarvamProvider({ apiKey: "test-key", fetch: fetchMock });
+      const provider = new SarvamProvider({
+        apiKey: "test-key",
+        baseUrl: "https://api.sarvam.ai/v2/",
+        fetch: fetchMock,
+      });
 
       const result = await provider.classify(classifierContext);
 

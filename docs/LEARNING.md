@@ -2,7 +2,7 @@
 
 Based on [How to Build a Coding Agent Harness](https://tej.as/blog/how-to-build-a-coding-agent-harness).
 
-Current stage: **Step 2.5**, using local **Qwen2.5-7B-Instruct** for coding and **Sarvam Prism** for discovery classification.
+Current stage: **Step 3 (active requirements; implementation pending)**, using local **Qwen2.5-7B-Instruct** for coding and **Sarvam Prism** for discovery classification.
 
 ## Roadmap
 
@@ -10,7 +10,13 @@ Current stage: **Step 2.5**, using local **Qwen2.5-7B-Instruct** for coding and 
 - **Step 1 — Agent loop:** let the model request `read_file`; execute it and return the result.
 - **Step 2 — Coding tools:** add `list_files`, `write_file`, `edit_file`, and `bash`.
 - **Step 2.5 — Discovery:** [route requests and gate final answers with Sarvam Prism](STEP-2.5-discovery.md).
-- **Step 3 — Safety:** approval gates and step/token budgets.
+- **Step 2.5.1 — Failure analysis:** [why an honest non-answer passed](learning/learning2.5.1.md).
+- **Step 2.5.2 — Targeted discovery:** [bounded phases, answer completeness, and modification evidence](steps/step2.5.2.md).
+- **Step 2.5.2 — Trace analysis:** [four readiness assessments over evolving evidence](learning/learning2.5.2.md).
+- **BUG-001 (open) — Planning evidence:** [documentation alone produced a false-positive implementation plan](bugs/BUG-001-docs-only-implementation-plan.md).
+- **Experiment 1 (pending) — Classifier calibration:** [concept-specific historical priors](experiments/exp1-pending.md).
+- **Experiment 2 (pending) — Evidence fidelity:** [semantic handoff with concepts, paths, and symbols](experiments/exp2-pending.md).
+- **Step 3 (active) — Reliability and safety:** [concise candidates, evidence fidelity, finish reasons, approvals, and global budgets](steps/step3.md).
 - **Step 4 — Context:** truncate tool output, compact history, and track usage.
 - **Step 5 — Phases:** give independent subtasks fresh contexts and short handoffs.
 - **Step 6 — Local provider:** swap the model without changing the harness.
@@ -56,6 +62,16 @@ messages → model → tool call → harness executes → tool result → model 
 - Incomplete candidates trigger discovery feedback, ambiguity triggers clarification, and a retry limit forces a bounded final response.
 - Classifier calls use selective context and have separate request/response logs. Qwen history compaction remains a Step 4 task.
 
+## Step 2.5.2: What We Learned
+
+- Content search resolves project terms, but navigation alone is not implementation evidence.
+- The harness must enforce discovery and implementation phases; prompt instructions alone do not create boundaries.
+- Evidence relevance, candidate completeness, and factual grounding are independent readiness checks.
+- Change completion requires a successful mutation and a current post-mutation `npm test`; earlier verification becomes stale after another edit.
+- Duplicate suppression and a discovery-step cap prevent retry resets from creating unbounded exploration.
+- Malformed tool output needs a correction round rather than final-answer handling.
+- `@path` prompts deliver complete requirement files without multi-line paste loss.
+
 ## Context Management
 
 Every Step 1 model call resends the conversation, including previous tool output. This becomes expensive as history grows.
@@ -71,4 +87,4 @@ Step 4 adds truncation and compaction. Step 5 isolates independent work into fre
 
 ## Next Experiment
 
-Add Step 3 approval gates for `write_file`, `edit_file`, and `bash`, plus step and token budgets. Verify that a denied write returns an error to the model without changing the file.
+Implement [Step 3](steps/step3.md), beginning with concise candidates, evidence fidelity, and finish-reason handling. Then add approval gates and global step/token budgets. Verify that denied mutations return visible ask-the-user errors without changing files.

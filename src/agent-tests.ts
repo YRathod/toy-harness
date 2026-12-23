@@ -1,11 +1,17 @@
 import { createAgent } from "./agent.js";
-import type { DiscoveryAssessment, DiscoveryEvidence, DiscoveryRoute } from "./discovery.js";
+import type {
+  DiscoveryAssessment,
+  DiscoveryEvidence,
+  DiscoveryRoute,
+  TaskType,
+} from "./discovery.js";
 import { assertEqual, type TestCase } from "./harness.js";
 import type { ToolDefinition } from "./tools.js";
 import type {
   ChatMessage,
   ChatProvider,
   ClassificationResult,
+  ClassifierAnswer,
   ClassifierContext,
   ClassifierProvider,
   CompleteOptions,
@@ -18,6 +24,15 @@ interface ChatRequest {
   options?: CompleteOptions;
 }
 
+interface FakeClassifierOptions {
+  route?: DiscoveryRoute;
+  taskType?: TaskType;
+  requiresImplementation?: boolean;
+  relevance?: number[];
+  assessments?: DiscoveryAssessment[];
+  contexts?: ClassifierContext[];
+}
+
 export const agentTests: TestCase[] = [
   {
     name: "general questions do not require project evidence",
@@ -26,12 +41,10 @@ export const agentTests: TestCase[] = [
       const reads: string[] = [];
       const agent = createAgent({
         provider: fakeChat([completion("A Map stores key-value pairs.")], requests),
-        classifier: fakeClassifier("general"),
+        classifier: fakeClassifier({ route: "general", requiresImplementation: false }),
         tools: [fakeReadTool(reads)],
       });
-
       const result = await quiet(() => agent.run("What is a JavaScript Map?", []));
-
       assertEqual(result.text, "A Map stores key-value pairs.");
       assertEqual(reads.length, 0);
       assertEqual(requests.length, 1);
@@ -47,31 +60,20 @@ export const agentTests: TestCase[] = [
         provider: fakeChat(
           [
             completion("This is a Node.js project."),
-            completion("", [readCall("src/tools.ts")]),
+            completion("", [call("read_file", { path: "src/tools.ts" })]),
             completion("The registry maps tool names to definitions."),
           ],
           requests,
         ),
-        classifier: fakeClassifier(
-          "project",
-          [{ answerable: 0.95, grounded: 0.9, clarify: 0.05 }],
-          contexts,
-        ),
+        classifier: fakeClassifier({ contexts }),
         tools: [fakeReadTool(reads)],
       });
-
       const result = await quiet(() => agent.run("How does the tool registry work?", []));
-
       assertEqual(result.text, "The registry maps tool names to definitions.");
       assertEqual(reads.join(","), "src/tools.ts");
       assertEqual(requests.length, 3);
-      assertEqual(
-        requests[1]?.messages.some(
-          (message) => message.role === "system" && message.content.includes("not ready"),
-        ),
-        true,
-      );
       const evidence = contexts[1]?.state.evidence as DiscoveryEvidence[];
+      assertEqual(evidence[0]?.kind, "source");
       assertEqual(evidence[0]?.target, "src/tools.ts");
     },
   },
@@ -83,23 +85,23 @@ export const agentTests: TestCase[] = [
       const agent = createAgent({
         provider: fakeChat(
           [
-            completion("", [readCall("package.json")]),
+            completion("", [call("read_file", { path: "package.json" })]),
             completion("The registry is the npm build script."),
-            completion("", [readCall("src/agent.ts")]),
-            completion("The registry is a Map used for name lookup and execution."),
+            completion("", [call("read_file", { path: "src/agent.ts" })]),
+            completion("The registry is a Map used for lookup and execution."),
           ],
           requests,
         ),
-        classifier: fakeClassifier("project", [
-          { answerable: 0.2, grounded: 0.1, clarify: 0.05 },
-          { answerable: 0.95, grounded: 0.95, clarify: 0.05 },
-        ]),
+        classifier: fakeClassifier({
+          assessments: [
+            assessment({ evidenceRelevant: 0.2, candidateComplete: 0.2, grounded: 0.9 }),
+            assessment(),
+          ],
+        }),
         tools: [fakeReadTool(reads)],
       });
-
       const result = await quiet(() => agent.run("How does the tool registry work?", []));
-
-      assertEqual(result.text, "The registry is a Map used for name lookup and execution.");
+      assertEqual(result.text, "The registry is a Map used for lookup and execution.");
       assertEqual(reads.join(","), "package.json,src/agent.ts");
       assertEqual(requests.length, 4);
     },
@@ -111,12 +113,10 @@ export const agentTests: TestCase[] = [
       const reads: string[] = [];
       const agent = createAgent({
         provider: fakeChat([completion("Which registry do you mean?")], requests),
-        classifier: fakeClassifier("unclear"),
+        classifier: fakeClassifier({ route: "unclear", requiresImplementation: false }),
         tools: [fakeReadTool(reads)],
       });
-
       const result = await quiet(() => agent.run("Explain the registry", []));
-
       assertEqual(result.text, "Which registry do you mean?");
       assertEqual(reads.length, 0);
       assertEqual(requests[0]?.options?.tools, undefined);
@@ -125,24 +125,16 @@ export const agentTests: TestCase[] = [
   {
     name: "failed reads do not count as discovery evidence",
     run: async () => {
-      const requests: ChatRequest[] = [];
       const reads: string[] = [];
       const contexts: ClassifierContext[] = [];
       const agent = createAgent({
-        provider: fakeChat(
-          [
-            completion("", [readCall("missing.ts")]),
-            completion("I could not find the implementation."),
-            completion("", [readCall("src/agent.ts")]),
-            completion("The implementation catches tool errors."),
-          ],
-          requests,
-        ),
-        classifier: fakeClassifier(
-          "project",
-          [{ answerable: 0.9, grounded: 0.9, clarify: 0.05 }],
-          contexts,
-        ),
+        provider: fakeChat([
+          completion("", [call("read_file", { path: "missing.ts" })]),
+          completion("I could not find the implementation."),
+          completion("", [call("read_file", { path: "src/agent.ts" })]),
+          completion("The implementation catches tool errors."),
+        ]),
+        classifier: fakeClassifier({ contexts }),
         tools: [
           fakeReadTool(reads, (path) => {
             if (path === "missing.ts") throw new Error("File not found");
@@ -150,66 +142,290 @@ export const agentTests: TestCase[] = [
           }),
         ],
       });
-
       const result = await quiet(() => agent.run("Explain tool error handling", []));
-
       assertEqual(result.text, "The implementation catches tool errors.");
       assertEqual(reads.join(","), "missing.ts,src/agent.ts");
       assertEqual(contexts.length, 2);
     },
   },
   {
-    name: "the readiness gate can request clarification after inspection",
+    name: "relevant evidence with user-only ambiguity produces clarification",
     run: async () => {
       const requests: ChatRequest[] = [];
       const agent = createAgent({
         provider: fakeChat(
           [
-            completion("", [readCall("src/agent.ts")]),
+            completion("", [call("read_file", { path: "src/agent.ts" })]),
             completion("The registry probably works like a package registry."),
             completion("Do you mean the tool registry in src/agent.ts?"),
           ],
           requests,
         ),
-        classifier: fakeClassifier("project", [
-          { answerable: 0.4, grounded: 0.8, clarify: 0.9 },
-        ]),
+        classifier: fakeClassifier({
+          assessments: [
+            assessment({ candidateComplete: 0.4, grounded: 0.8, clarify: 0.9 }),
+          ],
+        }),
         tools: [fakeReadTool([])],
       });
-
       const result = await quiet(() => agent.run("Explain the registry", []));
-
       assertEqual(result.text, "Do you mean the tool registry in src/agent.ts?");
       assertEqual(requests.length, 3);
       assertEqual(requests[2]?.options?.tools, undefined);
     },
   },
   {
-    name: "the discovery limit forces a bounded text-only answer",
+    name: "candidate retries end with an honest bounded response",
     run: async () => {
+      const requests: ChatRequest[] = [];
+      const agent = createAgent({
+        provider: fakeChat([completion("A generic guess."), completion("Another guess.")], requests),
+        classifier: fakeClassifier({}),
+        tools: [fakeReadTool([])],
+        maxDiscoveryAttempts: 1,
+      });
+      const result = await quiet(() => agent.run("How does the registry work?", []));
+      assertEqual(result.text.includes("could not establish a complete, grounded answer"), true);
+      assertEqual(requests.length, 2);
+    },
+  },
+  {
+    name: "navigation alone cannot satisfy an implementation explanation",
+    run: async () => {
+      const searches: string[] = [];
+      const reads: string[] = [];
+      const contexts: ClassifierContext[] = [];
+      const agent = createAgent({
+        provider: fakeChat([
+          completion("", [call("search_files", { query: "registry", path: "src" })]),
+          completion("The search result explains everything."),
+          completion("", [call("read_file", { path: "src/agent.ts" })]),
+          completion("The registry is a Map in src/agent.ts."),
+        ]),
+        classifier: fakeClassifier({ contexts }),
+        tools: [
+          fakeTool("search_files", async (args) => {
+            searches.push(String(args.query));
+            return "src/agent.ts:28: const registry = new Map(...)";
+          }),
+          fakeReadTool(reads),
+        ],
+      });
+      const result = await quiet(() => agent.run("How does the registry work?", []));
+      assertEqual(result.text, "The registry is a Map in src/agent.ts.");
+      assertEqual(searches.join(","), "registry");
+      assertEqual(reads.join(","), "src/agent.ts");
+      assertEqual(contexts.length, 2);
+    },
+  },
+  {
+    name: "navigation evidence can answer a navigation-only project question",
+    run: async () => {
+      const reads: string[] = [];
+      const agent = createAgent({
+        provider: fakeChat([
+          completion("", [call("list_files", { path: "src" })]),
+          completion("src contains agent.ts and tools.ts."),
+        ]),
+        classifier: fakeClassifier({ requiresImplementation: false }),
+        tools: [
+          fakeTool("list_files", async () => "agent.ts\ntools.ts"),
+          fakeReadTool(reads),
+        ],
+      });
+      const result = await quiet(() => agent.run("Which files are directly inside src?", []));
+      assertEqual(result.text, "src contains agent.ts and tools.ts.");
+      assertEqual(reads.length, 0);
+    },
+  },
+  {
+    name: "duplicate discovery calls do not execute twice",
+    run: async () => {
+      let listings = 0;
+      const agent = createAgent({
+        provider: fakeChat([
+          completion("", [call("list_files", { path: "src" })]),
+          completion("", [call("list_files", { path: "src" })]),
+          completion("", [call("read_file", { path: "src/agent.ts" })]),
+          completion("The registry is a Map."),
+        ]),
+        classifier: fakeClassifier({}),
+        tools: [
+          fakeTool("list_files", async () => {
+            listings += 1;
+            return "agent.ts";
+          }),
+          fakeReadTool([]),
+        ],
+      });
+      const result = await quiet(() => agent.run("How does the registry work?", []));
+      assertEqual(result.text, "The registry is a Map.");
+      assertEqual(listings, 1);
+      assertEqual(
+        result.messages.some(
+          (message) => message.role === "tool" && message.content.includes("Duplicate discovery call"),
+        ),
+        true,
+      );
+    },
+  },
+  {
+    name: "discovery step cap survives retry resets and duplicates",
+    run: async () => {
+      let listings = 0;
       const requests: ChatRequest[] = [];
       const agent = createAgent({
         provider: fakeChat(
           [
-            completion("A generic guess."),
-            completion("Another generic guess."),
-            completion("I could not inspect the project, so its registry behavior is unresolved."),
+            completion("", [call("list_files", { path: "src" })]),
+            completion("", [call("list_files", { path: "src" })]),
+            completion("", [call("list_files", { path: "src" })]),
           ],
           requests,
         ),
-        classifier: fakeClassifier("project"),
-        tools: [fakeReadTool([])],
-        maxDiscoveryAttempts: 1,
+        classifier: fakeClassifier({}),
+        tools: [
+          fakeTool("list_files", async () => {
+            listings += 1;
+            return "agent.ts";
+          }),
+        ],
+        maxDiscoverySteps: 2,
       });
-
-      const result = await quiet(() => agent.run("How does the tool registry work?", []));
-
-      assertEqual(
-        result.text,
-        "I could not inspect the project, so its registry behavior is unresolved.",
-      );
+      const result = await quiet(() => agent.run("Explore src forever", []));
+      assertEqual(result.text.includes("Discovery step limit reached"), true);
+      assertEqual(listings, 1);
       assertEqual(requests.length, 3);
-      assertEqual(requests[2]?.options?.tools, undefined);
+    },
+  },
+  {
+    name: "relevant evidence unlocks implementation and npm test completes a change",
+    run: async () => {
+      const requests: ChatRequest[] = [];
+      const writes: string[] = [];
+      const commands: string[] = [];
+      const agent = createAgent({
+        provider: fakeChat(
+          [
+            completion("", [call("read_file", { path: "src/tools.ts" })]),
+            completion("", [call("write_file", { path: "src/new.ts", content: "export {};" })]),
+            completion("", [call("bash", { command: "npm test" })]),
+            completion("Implemented and tested the change."),
+          ],
+          requests,
+        ),
+        classifier: fakeClassifier({ taskType: "change", relevance: [0.9] }),
+        tools: [fakeReadTool([]), fakeWriteTool(writes), fakeBashTool(commands)],
+      });
+      const result = await quiet(() => agent.run("Add src/new.ts and test it", []));
+      assertEqual(result.text, "Implemented and tested the change.");
+      assertEqual(writes.length, 1);
+      assertEqual(commands.join(","), "npm test");
+      assertEqual(toolNames(requests[0]).includes("write_file"), false);
+      assertEqual(toolNames(requests[1]).includes("write_file"), true);
+    },
+  },
+  {
+    name: "discover rejects writes even when the model emits them",
+    run: async () => {
+      const requests: ChatRequest[] = [];
+      const writes: string[] = [];
+      const agent = createAgent({
+        provider: fakeChat(
+          [
+            completion("", [call("write_file", { path: "src/bad.ts", content: "bad" })]),
+            completion("", [call("read_file", { path: "src/tools.ts" })]),
+            completion("", [call("write_file", { path: "src/good.ts", content: "good" })]),
+            completion("", [call("bash", { command: "npm test" })]),
+            completion("Implemented and tested."),
+          ],
+          requests,
+        ),
+        classifier: fakeClassifier({ taskType: "change", relevance: [0.9] }),
+        tools: [fakeReadTool([]), fakeWriteTool(writes), fakeBashTool([])],
+      });
+      const result = await quiet(() => agent.run("Add src/good.ts", []));
+      assertEqual(result.text, "Implemented and tested.");
+      assertEqual(writes.join(","), "src/good.ts");
+      assertEqual(
+        result.messages.some(
+          (message) => message.role === "tool" && message.content.includes("unavailable during discover"),
+        ),
+        true,
+      );
+      assertEqual(toolNames(requests[0]).includes("write_file"), false);
+    },
+  },
+  {
+    name: "a change cannot claim completion before mutation and verification",
+    run: async () => {
+      const writes: string[] = [];
+      const commands: string[] = [];
+      const agent = createAgent({
+        provider: fakeChat([
+          completion("", [call("read_file", { path: "src/tools.ts" })]),
+          completion("The change is complete."),
+          completion("", [call("write_file", { path: "src/new.ts", content: "export {};" })]),
+          completion("", [call("bash", { command: "npm test" })]),
+          completion("Implemented and tested."),
+        ]),
+        classifier: fakeClassifier({ taskType: "change", relevance: [0.9] }),
+        tools: [fakeReadTool([]), fakeWriteTool(writes), fakeBashTool(commands)],
+      });
+      const result = await quiet(() => agent.run("Add src/new.ts", []));
+      assertEqual(result.text, "Implemented and tested.");
+      assertEqual(writes.length, 1);
+      assertEqual(commands.join(","), "npm test");
+    },
+  },
+  {
+    name: "a later mutation makes earlier verification stale",
+    run: async () => {
+      const writes: string[] = [];
+      const commands: string[] = [];
+      const agent = createAgent({
+        provider: fakeChat([
+          completion("", [call("read_file", { path: "src/tools.ts" })]),
+          completion("", [call("write_file", { path: "src/a.ts", content: "a" })]),
+          completion("", [call("bash", { command: "npm test" })]),
+          completion("", [call("write_file", { path: "src/b.ts", content: "b" })]),
+          completion("Both changes are fully tested."),
+          completion("", [call("bash", { command: "npm test" })]),
+          completion("Both changes are tested with the latest npm test."),
+        ]),
+        classifier: fakeClassifier({ taskType: "change", relevance: [0.9] }),
+        tools: [fakeReadTool([]), fakeWriteTool(writes), fakeBashTool(commands)],
+      });
+      const result = await quiet(() => agent.run("Add two files and test them", []));
+      assertEqual(result.text, "Both changes are tested with the latest npm test.");
+      assertEqual(writes.length, 2);
+      assertEqual(commands.join(","), "npm test,npm test");
+    },
+  },
+  {
+    name: "malformed tool output triggers correction without partial execution",
+    run: async () => {
+      const writes: string[] = [];
+      const contexts: ClassifierContext[] = [];
+      const agent = createAgent({
+        provider: fakeChat([
+          malformedCompletion('<tool_call>{"name":"write_file","arguments":{"path":"src/bad.ts"}'),
+          completion("", [call("read_file", { path: "src/agent.ts" })]),
+          completion("The registry is a Map."),
+        ]),
+        classifier: fakeClassifier({ contexts }),
+        tools: [fakeReadTool([]), fakeWriteTool(writes)],
+      });
+      const result = await quiet(() => agent.run("Explain the registry", []));
+      assertEqual(result.text, "The registry is a Map.");
+      assertEqual(writes.length, 0);
+      assertEqual(contexts.length, 2);
+      assertEqual(
+        result.messages.some(
+          (message) => message.role === "system" && message.content.includes("malformed tool call"),
+        ),
+        true,
+      );
     },
   },
 ];
@@ -218,11 +434,20 @@ function completion(text: string, toolCalls: ToolCall[] = []): Completion {
   return { text, toolCalls, usage: { inputTokens: 0, outputTokens: 0 } };
 }
 
-function readCall(path: string): ToolCall {
-  return { id: `call-${path}`, name: "read_file", arguments: { path } };
+function malformedCompletion(rawText: string): Completion {
+  return {
+    text: "",
+    toolCalls: [],
+    usage: { inputTokens: 0, outputTokens: 0 },
+    malformed: { message: "Unclosed tool call", rawText },
+  };
 }
 
-function fakeChat(completions: Completion[], requests: ChatRequest[]): ChatProvider {
+function call(name: string, args: ToolCall["arguments"]): ToolCall {
+  return { id: `call-${name}-${JSON.stringify(args)}`, name, arguments: args };
+}
+
+function fakeChat(completions: Completion[], requests: ChatRequest[] = []): ChatProvider {
   let index = 0;
   return {
     complete: async (messages, options) => {
@@ -234,48 +459,83 @@ function fakeChat(completions: Completion[], requests: ChatRequest[]): ChatProvi
   };
 }
 
-function fakeClassifier(
-  route: DiscoveryRoute,
-  assessments: DiscoveryAssessment[] = [],
-  contexts: ClassifierContext[] = [],
-): ClassifierProvider {
+function fakeClassifier(options: FakeClassifierOptions): ClassifierProvider {
+  const route = options.route ?? "project";
+  const taskType = options.taskType ?? "explain";
+  const requiresImplementation = options.requiresImplementation ?? true;
+  const assessments = options.assessments ?? [];
+  const relevance = options.relevance ?? [];
+  const contexts = options.contexts ?? [];
   let assessmentIndex = 0;
+  let relevanceIndex = 0;
   return {
     classify: async (context) => {
       contexts.push(context);
-      if (context.questions.route) return classification(route);
-      const assessment = assessments[assessmentIndex++];
-      if (!assessment) throw new Error("Unexpected classifier assessment");
-      return classification(route, assessment);
+      if (context.questions.route) {
+        return classification({
+          route: {
+            type: "choice",
+            choice: route,
+            probabilities: { [route]: 1 },
+            confidence: 1,
+          },
+          taskType: {
+            type: "choice",
+            choice: taskType,
+            probabilities: { [taskType]: 1 },
+            confidence: 1,
+          },
+          requiresImplementation: bool(requiresImplementation ? 1 : 0),
+        });
+      }
+      if (context.questions.evidence_relevant && !context.questions.candidate_complete) {
+        const probability = relevance[relevanceIndex++];
+        if (probability === undefined) throw new Error("Unexpected evidence assessment");
+        return classification({ evidence_relevant: bool(probability) });
+      }
+      const value = assessments[assessmentIndex++] ?? assessment();
+      return classification({
+        evidence_relevant: bool(value.evidenceRelevant),
+        candidate_complete: bool(value.candidateComplete),
+        grounded: bool(value.grounded),
+        clarify: bool(value.clarify),
+      });
     },
   };
 }
 
-function classification(
-  route: DiscoveryRoute,
-  assessment?: DiscoveryAssessment,
-): ClassificationResult {
+function assessment(overrides: Partial<DiscoveryAssessment> = {}): DiscoveryAssessment {
   return {
-    answers: {
-      route: {
-        type: "choice",
-        choice: route,
-        probabilities: {
-          general: route === "general" ? 1 : 0,
-          project: route === "project" ? 1 : 0,
-          unclear: route === "unclear" ? 1 : 0,
-        },
-        confidence: 1,
+    evidenceRelevant: 0.95,
+    candidateComplete: 0.95,
+    grounded: 0.95,
+    clarify: 0.05,
+    ...overrides,
+  };
+}
+
+function bool(probability: number): ClassifierAnswer {
+  return { type: "bool", probability };
+}
+
+function classification(answers: Record<string, ClassifierAnswer>): ClassificationResult {
+  return { answers, usage: { inputTokens: 0, outputTokens: 0 } };
+}
+
+function fakeTool(
+  name: string,
+  execute: (args: ToolCall["arguments"]) => Promise<string>,
+): ToolDefinition {
+  return {
+    spec: {
+      type: "function",
+      function: {
+        name,
+        description: `Fake ${name}`,
+        parameters: { type: "object", properties: {} },
       },
-      ...(assessment
-        ? {
-            answerable: { type: "bool" as const, probability: assessment.answerable },
-            grounded: { type: "bool" as const, probability: assessment.grounded },
-            clarify: { type: "bool" as const, probability: assessment.clarify },
-          }
-        : {}),
     },
-    usage: { inputTokens: 0, outputTokens: 0 },
+    execute,
   };
 }
 
@@ -283,21 +543,31 @@ function fakeReadTool(
   reads: string[],
   read: (path: string) => string = (path) => `Contents of ${path}`,
 ): ToolDefinition {
-  return {
-    spec: {
-      type: "function",
-      function: {
-        name: "read_file",
-        description: "Read a project file.",
-        parameters: { type: "object", properties: { path: { type: "string" } } },
-      },
-    },
-    execute: async (args) => {
-      const path = String(args.path);
-      reads.push(path);
-      return read(path);
-    },
-  };
+  return fakeTool("read_file", async (args) => {
+    const path = String(args.path);
+    reads.push(path);
+    return read(path);
+  });
+}
+
+function fakeWriteTool(writes: string[]): ToolDefinition {
+  return fakeTool("write_file", async (args) => {
+    const path = String(args.path);
+    writes.push(path);
+    return `Wrote ${path}`;
+  });
+}
+
+function fakeBashTool(commands: string[]): ToolDefinition {
+  return fakeTool("bash", async (args) => {
+    const command = String(args.command);
+    commands.push(command);
+    return "Tests passed";
+  });
+}
+
+function toolNames(request: ChatRequest | undefined): string[] {
+  return request?.options?.tools?.map((spec) => spec.function.name) ?? [];
 }
 
 async function quiet<T>(run: () => Promise<T>): Promise<T> {

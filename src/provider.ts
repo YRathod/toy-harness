@@ -59,23 +59,36 @@ export class QwenProvider implements ChatProvider {
   }
 }
 
-function parseCompletion(text: string): { text: string; toolCalls: ToolCall[] } {
+export function parseCompletion(text: string): Omit<Completion, "usage"> {
   const toolCalls: ToolCall[] = [];
   const pattern = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/g;
 
-  for (const match of text.matchAll(pattern)) {
-    const parsed = JSON.parse(match[1]) as { name?: unknown; arguments?: unknown };
-    if (typeof parsed.name !== "string" || !isJsonObject(parsed.arguments)) {
-      throw new Error("Qwen returned an invalid tool call");
+  try {
+    for (const match of text.matchAll(pattern)) {
+      const parsed = JSON.parse(match[1]) as { name?: unknown; arguments?: unknown };
+      if (typeof parsed.name !== "string" || !isJsonObject(parsed.arguments)) {
+        throw new Error("Invalid tool-call shape");
+      }
+      toolCalls.push({
+        id: `call_${randomUUID()}`,
+        name: parsed.name,
+        arguments: parsed.arguments,
+      });
     }
-    toolCalls.push({
-      id: `call_${randomUUID()}`,
-      name: parsed.name,
-      arguments: parsed.arguments,
-    });
+  } catch (cause) {
+    return malformed(text, `Qwen returned an invalid tool call: ${String(cause)}`);
   }
 
-  return { text: text.replace(pattern, "").trim(), toolCalls };
+  const remaining = text.replace(pattern, "");
+  if (remaining.includes("<tool_call>") || remaining.includes("</tool_call>")) {
+    return malformed(text, "Qwen returned an unclosed tool call");
+  }
+
+  return { text: remaining.trim(), toolCalls };
+}
+
+function malformed(text: string, message: string): Omit<Completion, "usage"> {
+  return { text: "", toolCalls: [], malformed: { message, rawText: text } };
 }
 
 function isJsonObject(value: unknown): value is JsonObject {

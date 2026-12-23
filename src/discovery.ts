@@ -6,15 +6,24 @@ import type {
 } from "./types.js";
 
 export type DiscoveryRoute = "general" | "project" | "unclear";
+export type TaskType = "explain" | "change";
+
+export interface RoutingDecision {
+  route: DiscoveryRoute;
+  taskType: TaskType;
+  requiresImplementation: boolean;
+}
 
 export interface DiscoveryEvidence {
   tool: string;
   target: string;
   excerpt: string;
+  kind: "navigation" | "source" | "mutation" | "verification" | "execution";
 }
 
 export interface DiscoveryAssessment {
-  answerable: number;
+  evidenceRelevant: number;
+  candidateComplete: number;
   grounded: number;
   clarify: number;
 }
@@ -22,10 +31,11 @@ export interface DiscoveryAssessment {
 export class DiscoveryGate {
   constructor(
     private readonly classifier: ClassifierProvider,
-    private readonly threshold = 0.5,
+    private readonly acceptanceThreshold = 0.75,
+    private readonly clarificationThreshold = 0.5,
   ) {}
 
-  async route(question: string, history: ChatMessage[]): Promise<DiscoveryRoute> {
+  async route(question: string, history: ChatMessage[]): Promise<RoutingDecision> {
     const result = await this.classify({
       state: { question, recentMessages: recentConversation(history) },
       questions: {
@@ -38,14 +48,67 @@ export class DiscoveryGate {
             unclear: "The user must clarify the intended task before useful work can begin.",
           },
         },
+        taskType: {
+          type: "choice",
+          instructions: "Choose whether the user wants an explanation or a project modification.",
+          criteria: {
+            explain: "Explain, inspect, analyze, or answer without changing project files.",
+            change: "Create, edit, fix, implement, test, or otherwise change the project.",
+          },
+        },
+        requiresImplementation: {
+          type: "bool",
+          instructions: "Decide whether file contents are required instead of navigation alone.",
+          criteria: {
+            true: "The request requires reading source, configuration, or other file contents.",
+            false: "Directory listings or search locations alone can satisfy the request.",
+          },
+        },
       },
     });
-    const answer = result.answers.route;
-    if (answer?.type !== "choice" || !isRoute(answer.choice)) {
+    const routeAnswer = result.answers.route;
+    const taskAnswer = result.answers.taskType;
+    if (routeAnswer?.type !== "choice" || !isRoute(routeAnswer.choice)) {
       throw new Error("Classifier returned an invalid discovery route");
     }
-    console.log(`[discovery] route=${answer.choice} confidence=${answer.confidence}`);
-    return answer.choice;
+    if (taskAnswer?.type !== "choice" || !isTaskType(taskAnswer.choice)) {
+      throw new Error("Classifier returned an invalid task type");
+    }
+    const requiresImplementation = boolAnswer(result, "requiresImplementation") >= 0.5;
+    const decision = {
+      route: routeAnswer.choice,
+      taskType: routeAnswer.choice === "general" ? "explain" : taskAnswer.choice,
+      requiresImplementation:
+        routeAnswer.choice === "general"
+          ? false
+          : taskAnswer.choice === "change" || requiresImplementation,
+    } satisfies RoutingDecision;
+    console.log(
+      `[discovery] route=${decision.route} taskType=${decision.taskType} requiresImplementation=${decision.requiresImplementation} confidence=${routeAnswer.confidence}`,
+    );
+    return decision;
+  }
+
+  async assessEvidence(
+    question: string,
+    evidence: DiscoveryEvidence[],
+    history: ChatMessage[],
+  ): Promise<number> {
+    const result = await this.classify({
+      state: {
+        question,
+        recentMessages: recentConversation(history),
+        evidence: evidence.slice(-8),
+      },
+      questions: {
+        evidence_relevant: relevanceQuestion(),
+      },
+    });
+    const probability = boolAnswer(result, "evidence_relevant");
+    console.log(
+      `[discovery] evidence_relevant=${probability} threshold=${this.acceptanceThreshold}`,
+    );
+    return probability;
   }
 
   async assess(
@@ -53,62 +116,77 @@ export class DiscoveryGate {
     candidateAnswer: string,
     evidence: DiscoveryEvidence[],
     history: ChatMessage[],
+    taskType: TaskType,
   ): Promise<DiscoveryAssessment> {
     const result = await this.classify({
       state: {
         question,
+        taskType,
         recentMessages: recentConversation(history),
         candidateAnswer: candidateAnswer.slice(0, 4_000),
         evidence: evidence.slice(-8),
       },
       questions: {
-        answerable: {
+        evidence_relevant: relevanceQuestion(),
+        candidate_complete: {
           type: "bool",
-          instructions: "Judge whether the evidence can answer the original request completely.",
+          instructions: "Judge whether the candidate completes the original request.",
           criteria: {
-            true: "The collected evidence is sufficient for a complete, correct answer.",
-            false: "Relevant evidence is missing or the request cannot be answered yet.",
+            true: "It directly provides the requested findings or accurately reports completed changes and verification.",
+            false: "It offers to inspect, asks for a discoverable path, gives unrelated findings, or omits requested work.",
           },
         },
         grounded: {
           type: "bool",
-          instructions: "Check the candidate answer against the collected evidence.",
+          instructions: "Check only the factual support for candidate claims.",
           criteria: {
             true: "Every project-specific claim in the candidate is supported by the evidence.",
-            false: "The candidate omits required findings or contains unsupported project claims.",
+            false: "The candidate contains unsupported project claims.",
           },
         },
         clarify: {
           type: "bool",
-          instructions: "Decide whether further inspection requires clarification from the user.",
+          instructions: "Decide whether only the user can resolve the remaining intent.",
           criteria: {
-            true: "The user's intent is ambiguous and cannot be resolved from project evidence.",
+            true: "The missing intent cannot be discovered from the project.",
             false: "The agent should answer or continue inspecting the project.",
           },
         },
       },
     });
     const assessment = {
-      answerable: boolAnswer(result, "answerable"),
+      evidenceRelevant: boolAnswer(result, "evidence_relevant"),
+      candidateComplete: boolAnswer(result, "candidate_complete"),
       grounded: boolAnswer(result, "grounded"),
       clarify: boolAnswer(result, "clarify"),
     };
     console.log(
-      `[discovery] answerable=${assessment.answerable} grounded=${assessment.grounded} clarify=${assessment.clarify}`,
+      `[discovery] evidence_relevant=${assessment.evidenceRelevant} candidate_complete=${assessment.candidateComplete} grounded=${assessment.grounded} clarify=${assessment.clarify}`,
+    );
+    console.log(
+      `[discovery] acceptanceThreshold=${this.acceptanceThreshold} clarificationThreshold=${this.clarificationThreshold}`,
     );
     return assessment;
   }
 
   accepts(assessment: DiscoveryAssessment): boolean {
     return (
-      assessment.clarify < this.threshold &&
-      assessment.answerable >= this.threshold &&
-      assessment.grounded >= this.threshold
+      assessment.clarify < this.clarificationThreshold &&
+      assessment.evidenceRelevant >= this.acceptanceThreshold &&
+      assessment.candidateComplete >= this.acceptanceThreshold &&
+      assessment.grounded >= this.acceptanceThreshold
     );
   }
 
   needsClarification(assessment: DiscoveryAssessment): boolean {
-    return assessment.clarify >= this.threshold;
+    return (
+      assessment.evidenceRelevant >= this.acceptanceThreshold &&
+      assessment.clarify >= this.clarificationThreshold
+    );
+  }
+
+  isRelevant(probability: number): boolean {
+    return probability >= this.acceptanceThreshold;
   }
 
   private async classify(context: ClassifierContext): Promise<ClassificationResult> {
@@ -123,6 +201,17 @@ export class DiscoveryGate {
       throw error;
     }
   }
+}
+
+function relevanceQuestion() {
+  return {
+    type: "bool" as const,
+    instructions: "Judge whether the evidence contains the facts needed for the original request.",
+    criteria: {
+      true: "The relevant implementation or other necessary facts are present.",
+      false: "Relevant evidence is missing or only unrelated navigation or configuration was inspected.",
+    },
+  };
 }
 
 function recentConversation(messages: ChatMessage[]): Array<{
@@ -146,4 +235,8 @@ function boolAnswer(result: ClassificationResult, id: string): number {
 
 function isRoute(value: string): value is DiscoveryRoute {
   return value === "general" || value === "project" || value === "unclear";
+}
+
+function isTaskType(value: string): value is TaskType {
+  return value === "explain" || value === "change";
 }

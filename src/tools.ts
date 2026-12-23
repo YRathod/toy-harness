@@ -1,10 +1,20 @@
 import { exec } from "node:child_process";
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
-import { dirname, resolve, sep } from "node:path";
+import { mkdir, readFile, readdir, realpath, writeFile } from "node:fs/promises";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { JsonObject, ToolSpec } from "./types.js";
 
 const execAsync = promisify(exec);
+const EXCLUDED_SEARCH_DIRECTORIES = new Set([
+  ".git",
+  "node_modules",
+  "dist",
+  "backup",
+  "run",
+  "%localappdata%",
+]);
+const SEARCH_TRUNCATION_NOTICE = "\n... Truncated: search output limit reached ...";
+const MAX_SEARCH_CONTENT_CHARS = 12_000 - SEARCH_TRUNCATION_NOTICE.length;
 
 export interface ToolDefinition {
   spec: ToolSpec;
@@ -58,6 +68,55 @@ export function createCodingTools(rootDirectory: string): ToolDefinition[] {
           .map((entry) => `${entry.name}${entry.isDirectory() ? "/" : ""}`)
           .sort()
           .join("\n");
+      },
+    ),
+    tool(
+      "search_files",
+      "Search file contents recursively for a case-insensitive literal string. Use it to locate code when a project term does not map to an obvious filename. Returns path:line: text and skips generated files and secrets.",
+      {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "Literal text to find" },
+          path: { type: "string", description: "Directory to search; defaults to ." },
+        },
+        required: ["query"],
+      },
+      async (args) => {
+        const query = stringArg(args, "query");
+        const path = optionalStringArg(args, "path") ?? ".";
+        const projectRoot = await realpath(root);
+        const searchRoot = await realpath(resolvePath(path));
+        if (searchRoot !== projectRoot && !searchRoot.startsWith(`${projectRoot}${sep}`)) {
+          throw new Error("Path must stay inside the project root");
+        }
+
+        const files = (await collectSearchFiles(searchRoot)).sort();
+        const normalizedQuery = query.toLowerCase();
+        const matches: string[] = [];
+        let characters = 0;
+        let truncated = false;
+
+        outer: for (const file of files) {
+          const content = await readFile(file, "utf8");
+          if (content.includes("\0")) continue;
+          const displayPath = relative(projectRoot, file).split(sep).join("/");
+          const lines = content.split(/\r?\n/);
+
+          for (let index = 0; index < lines.length; index += 1) {
+            if (!lines[index].toLowerCase().includes(normalizedQuery)) continue;
+            const match = `${displayPath}:${index + 1}: ${lines[index]}`;
+            const addedCharacters = match.length + (matches.length > 0 ? 1 : 0);
+            if (matches.length >= 50 || characters + addedCharacters > MAX_SEARCH_CONTENT_CHARS) {
+              truncated = true;
+              break outer;
+            }
+            matches.push(match);
+            characters += addedCharacters;
+          }
+        }
+
+        if (matches.length === 0) return "No matches found";
+        return matches.join("\n") + (truncated ? SEARCH_TRUNCATION_NOTICE : "");
       },
     ),
     tool(
@@ -125,6 +184,40 @@ export function createCodingTools(rootDirectory: string): ToolDefinition[] {
       },
     ),
   ];
+}
+
+async function collectSearchFiles(directory: string): Promise<string[]> {
+  const entries = await readdir(directory, { withFileTypes: true });
+  const files: string[] = [];
+
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) {
+      if (!EXCLUDED_SEARCH_DIRECTORIES.has(entry.name.toLowerCase())) {
+        files.push(...(await collectSearchFiles(path)));
+      }
+    } else if (entry.isFile() && !isSensitiveFile(entry.name)) {
+      files.push(path);
+    }
+  }
+
+  return files;
+}
+
+export function isSensitiveFile(name: string): boolean {
+  const normalized = name.toLowerCase();
+  return (
+    normalized === ".env" ||
+    normalized.startsWith(".env.") ||
+    normalized === "auth.json" ||
+    normalized === "id_rsa" ||
+    normalized === "id_ed25519" ||
+    normalized.endsWith("-key.txt") ||
+    /^credentials.*\.json$/.test(normalized) ||
+    /^secrets.*\.json$/.test(normalized) ||
+    /\.(?:key|pem|pfx|p12)$/.test(normalized)
+  );
 }
 
 function stringArg(args: JsonObject, name: string): string {

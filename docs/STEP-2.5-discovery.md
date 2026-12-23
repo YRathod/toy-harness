@@ -1,92 +1,141 @@
-# Step 2.5: Internal Discovery
+# Step 2.5–2.5.2: Evidence-Guided Coding Agent
 
-Status: **implemented**, with mocked classifier tests and an end-to-end local Qwen run using a Sarvam protocol stub.
+Status: **implemented**, with 33 passing tests and local end-to-end verification through real Qwen and a Sarvam protocol stub.
 
 ## First Principle
 
-An empty `toolCalls` array produces a candidate answer. A project-specific candidate becomes final only after the harness establishes that relevant evidence supports it.
+An empty `toolCalls` array produces a candidate response. Explanation answers require relevant, complete, grounded evidence. Change completion additionally requires a successful mutation and current verification.
 
 ## Architecture
 
 ```text
-user request
+user instruction or @path expansion
     ↓
 Sarvam route: general / project / unclear
+Sarvam task type: explain / change
+Sarvam implementation evidence required: bool
     ↓
-Qwen coding loop ↔ tool calls
+DISCOVER: list_files / search_files / read_file
     ↓
-successful results → evidence
+explain → four-score readiness gate
     ↓
-Qwen candidate answer
+change + relevant evidence → IMPLEMENT
     ↓
-Sarvam readiness: answerable / grounded / clarify
+write_file / edit_file / bash
     ↓
-answer / inspect more / clarify / bounded fallback
+mutation + current npm test + readiness gate
+    ↓
+answer / inspect more / clarify / honest bounded fallback
 ```
 
-Qwen remains the coding model. Sarvam Prism makes routing and readiness decisions; it does not replace the agent loop or execute tools.
+Qwen generates responses and tool calls. Sarvam Prism supplies routing and readiness decisions. The harness enforces phases, budgets, evidence requirements, and final acceptance.
 
 ## Components
 
-- `src/sarvam-provider.ts`: implements the Sarvam System One transport and typed response parsing.
-- `src/discovery.ts`: builds selective classifier contexts and interprets routing and readiness answers.
-- `src/agent.ts`: runs the Qwen loop, collects evidence, and controls discovery transitions.
-- `src/cli.ts`: injects `QwenProvider` and `SarvamProvider` into the agent.
-- `src/types.ts`: defines provider interfaces, allowing mocked providers in tests.
+- `src/agent.ts`: per-run state machine, tool boundaries, duplicate suppression, evidence tracking, and completion gates.
+- `src/discovery.ts`: routing, evidence-only relevance, four readiness dimensions, and thresholds.
+- `src/tools.ts`: coding tools, including bounded project-confined `search_files`.
+- `src/provider.ts`: Qwen transport, complete tool-call parsing, and malformed-output signaling.
+- `src/sarvam-provider.ts`: Sarvam System One transport and typed response parsing.
+- `src/prompt.ts`: project-confined `@path` expansion.
+- `src/cli.ts`: provider injection and complete prompt delivery.
+- `src/types.ts`: shared provider, completion, and classifier contracts.
 
-## 1. Routing
+## Routing
 
-Before calling Qwen, `DiscoveryGate.route()` asks Sarvam for one `choice`:
+One Sarvam request returns:
 
-- `general`: general programming knowledge is sufficient.
-- `project`: the request requires inspecting or changing this project.
-- `unclear`: Qwen should ask one concise clarifying question.
+- `route`: `general`, `project`, or `unclear`.
+- `taskType`: `explain` or `change`.
+- `requiresImplementation`: whether file contents are required instead of navigation alone.
 
-The routing context contains the current question and at most four recent non-empty user/assistant messages. Each recent message is limited to 1,500 characters.
+General questions default to explanation without project-evidence requirements. Change tasks always require implementation evidence.
 
-## 2. Evidence Collection
+## Discovery Boundaries
 
-The existing Qwen tool loop remains intact. Every successful tool result adds:
+Each project run begins in `discover` with only `list_files`, `search_files`, and `read_file` advertised. Mutation or shell calls emitted during this phase return visible errors without executing.
+
+Discovery state includes:
 
 ```ts
-interface DiscoveryEvidence {
-  tool: string;
-  target: string;
-  excerpt: string;
-}
+phase: "discover" | "implement";
+attemptedCalls: Set<string>;
+discoverySteps: number;
 ```
 
-Failed calls are returned to Qwen but excluded from evidence. Each excerpt is limited to 2,000 characters. Readiness assessment uses the latest eight evidence items and at most 4,000 characters of the candidate answer.
+Defaults:
 
-The full Qwen conversation is still retained. Selective context currently applies to classifier calls; Step 4 addresses Qwen history truncation and compaction.
+- Six requested discovery calls per run, including rejected duplicates.
+- Two rejected candidates or malformed-output corrections before an honest fallback.
+- Candidate retries reset when a successful call adds evidence; the discovery-step cap does not reset.
 
-## 3. Readiness Gate
+Duplicate calls are identified by tool name and sorted arguments. They return an error without executing again.
 
-For a project request with no evidence, the harness immediately requests another discovery round without making a readiness classification.
+## Evidence
 
-With evidence, Sarvam receives three `bool` questions:
+Successful results are classified as:
 
-- `answerable`: can the evidence answer the original request completely?
-- `grounded`: does the evidence support every project-specific claim in the candidate?
-- `clarify`: must the user resolve ambiguous intent?
+- `navigation`: `list_files` and `search_files`.
+- `source`: `read_file`.
+- `mutation`: successful `write_file` or `edit_file`.
+- `verification`: successful `npm test` after a mutation.
+- `execution`: other successful shell commands.
 
-The default threshold is `0.5`:
+Failed calls remain visible to Qwen but do not count as evidence. Navigation alone cannot satisfy a request marked as requiring implementation evidence.
+
+Classifier context remains selective: recent messages, the latest eight evidence items, bounded excerpts, and a bounded candidate answer. Qwen history compaction remains Step 4 work.
+
+## Readiness Gate
+
+Project candidates are assessed with four `bool` questions:
+
+- `evidence_relevant`: necessary implementation or facts are present.
+- `candidate_complete`: the candidate directly completes the request.
+- `grounded`: factual claims are supported by evidence.
+- `clarify`: only the user can resolve the remaining intent.
+
+Defaults:
 
 ```text
-clarify ≥ 0.5                                  → ask a clarifying question
-clarify < 0.5 and answerable ≥ 0.5 and grounded ≥ 0.5 → accept the answer
-otherwise                                      → inspect more
+acceptanceThreshold    = 0.75
+clarificationThreshold = 0.50
 ```
 
-General answers return directly from the Qwen loop without project evidence checks.
+Explanation acceptance requires relevance, completeness, and grounding at least `0.75`, with clarification below `0.50`. Relevant evidence with clarification at least `0.50` produces a targeted question. Other candidates continue discovery within the budgets.
 
-## 4. Retry and Stop Conditions
+An evidence-only relevance call controls the transition from `discover` to `implement`; a successful file read alone does not unlock mutation.
 
-A rejected candidate adds internal feedback asking Qwen to inspect the actual project and avoid another generic answer.
+## Modification Completion
 
-The default is two discovery retries. At the limit, Qwen receives a text-only request to summarize supported findings and identify unresolved parts. Clarification responses also run without tool specifications.
+Every successful mutation increments `mutationVersion`. A successful `npm test` after that mutation sets `verifiedVersion` to the same value.
 
-## 5. Provider Configuration
+A change can return a completion claim only when:
+
+```text
+mutationVersion > 0
+verifiedVersion === mutationVersion
+readiness gate passes
+```
+
+Another mutation makes earlier verification stale. Failed tests do not establish verification. When evidence is missing, the agent continues implementation or returns a deterministic unresolved report rather than claiming success.
+
+## Search and Complete Prompts
+
+`search_files` performs case-insensitive literal content search with deterministic `path:line: match` output. It confines paths to the project, skips symlinks, secrets, binaries, dependencies, build output, backups, and run artifacts, and caps output at 50 matches or 12,000 characters.
+
+`@path` expands a complete UTF-8 file into the user prompt while preserving surrounding instructions:
+
+```bash
+node dist/cli.js "Implement @docs/steps/step2.5.2.md and run npm test."
+```
+
+Expansion enforces project-root and sensitive-file checks and logs the path and character count.
+
+## Malformed Tool Calls
+
+The Qwen parser detects unclosed blocks, invalid JSON, and invalid call shapes. Malformed responses return a correction instruction without executing partial calls or entering the readiness gate. Valid single and multiple tool-call blocks remain supported.
+
+## Provider Configuration
 
 `SarvamProvider` uses:
 
@@ -95,47 +144,32 @@ The default is two discovery retries. At the limit, Qwen receives a text-only re
 - Authentication: `SARVAM_API_KEY` in the `api-subscription-key` header
 - Optional endpoint override: `SARVAM_BASE_URL`
 
-Example in PowerShell:
-
-```powershell
-$env:SARVAM_API_KEY = "<your-key>"
-npm run build
-node dist/cli.js "How does the tool registry work?"
-```
-
-With the live provider, the current question, selected recent messages, candidate answer, and tool excerpts are sent to Sarvam.
+With the live provider, selected recent messages, the current question, candidate answers, and tool excerpts are sent to Sarvam.
 
 ## Logging
 
-The CLI exposes every model and classifier interaction:
+The CLI exposes:
 
-```text
-[harness → classifier]
-[classifier → harness]
-[discovery] route=project confidence=...
-[discovery] answerable=... grounded=... clarify=...
-[discovery] status=answer|inspect_more|clarify|limit_reached
-[harness → model]
-[model → harness]
-[harness → tool]
-[tool → harness]
-```
+- Qwen and Sarvam requests/responses.
+- Route, task type, and implementation-evidence decisions.
+- Phase and discovery-step usage.
+- Tool calls, results, and duplicate rejections.
+- Four readiness scores and thresholds.
+- Mutation and verification versions.
+- Malformed-call corrections and `@path` expansions.
+- Final acceptance, clarification, continuation, or bounded fallback.
 
 ## Verification
 
-`npm test` covers:
+`npm test` reports **33 passed, 0 failed**.
 
-- General questions without project inspection
-- Missing and insufficient evidence retries
-- Initial and post-discovery clarification
-- Failed reads excluded from evidence
-- Discovery limits and text-only fallback
-- Sarvam URL, authentication header, `bool`→`noul` mapping, and response parsing
+Local end-to-end runs with real Qwen and a Sarvam protocol stub verified:
 
-Result: **11 passed, 0 failed**.
+- `@path` expansion, registry search, source inspection, and readiness acceptance.
+- Exact file creation followed by `npm test`, with matching mutation and verification versions.
 
-The real CLI and local Qwen also completed a `read_file` task against a local Sarvam protocol stub. This verified the full wiring; the stub always accepted readiness, so it did not measure classification quality. A live Sarvam API call has not been made.
+The stub returned high readiness scores, so these runs verified wiring rather than classifier judgment. No live Sarvam call was made; threshold calibration with real classifications remains pending.
 
 ## Next Step
 
-Step 3 adds approval gates for `write_file`, `edit_file`, and `bash`, plus step and token budgets.
+Step 3 adds approval gates for `write_file`, `edit_file`, and `bash`, plus global step and token budgets.
