@@ -1,3 +1,4 @@
+import { posix } from "node:path";
 import {
   DiscoveryGate,
   type DiscoveryAssessment,
@@ -8,6 +9,7 @@ import type { ToolDefinition } from "./tools.js";
 import type {
   ChatMessage,
   ChatProvider,
+  ClassifierBoolQuestion,
   ClassifierProvider,
   Completion,
   ToolCall,
@@ -19,6 +21,7 @@ interface AgentOptions {
   tools: ToolDefinition[];
   maxDiscoveryAttempts?: number;
   maxDiscoverySteps?: number;
+  relevanceQuestion?: ClassifierBoolQuestion;
 }
 
 export interface AgentResult {
@@ -35,14 +38,16 @@ export function createAgent({
   tools,
   maxDiscoveryAttempts = 2,
   maxDiscoverySteps = 6,
+  relevanceQuestion,
 }: AgentOptions) {
   const registry = new Map(tools.map((definition) => [definition.spec.function.name, definition]));
-  const discovery = new DiscoveryGate(classifier);
+  const discovery = new DiscoveryGate(classifier, undefined, undefined, relevanceQuestion);
 
   async function run(input: string, history: ChatMessage[]): Promise<AgentResult> {
     const messages: ChatMessage[] = [...history, { role: "user", content: input }];
     const evidence: DiscoveryEvidence[] = [];
     const attemptedCalls = new Set<string>();
+    const requiredTargets = new Set(extractImplementationTargets(input));
     const routing = await discovery.route(input, history);
 
     if (routing.route === "unclear") {
@@ -105,15 +110,8 @@ export function createAgent({
             );
           }
 
-          if (
-            routing.taskType === "change" &&
-            phase === "discover" &&
-            discovery.isRelevant(assessment.evidenceRelevant)
-          ) {
+          if (await maybeEnterImplement()) {
             phase = "implement";
-            candidateAttempts = 0;
-            logPhaseTransition(phase, assessment.evidenceRelevant);
-            messages.push({ role: "system", content: implementationInstruction() });
             continue;
           }
 
@@ -147,12 +145,18 @@ export function createAgent({
         console.log(
           `[discovery] status=${phase === "implement" ? "implement_more" : "inspect_more"} attempt=${candidateAttempts}`,
         );
+        const unreadTargets =
+          routing.taskType === "change" && phase === "discover"
+            ? unreadRequiredTargets(evidence, requiredTargets)
+            : [];
         messages.push({
           role: "system",
           content:
             phase === "implement"
               ? `The change is not complete. Mutation version: ${mutationVersion}; verified version: ${verifiedVersion}. Complete the requested edit and run npm test after the final mutation. Do not claim success without that evidence.`
-              : "The previous answer is not ready. Resolve project terms with content search, read the relevant implementation, and do not ask for paths that can be discovered in the project.",
+              : unreadTargets.length > 0
+                ? targetInspectionInstruction(unreadTargets)
+                : "The previous answer is not ready. Resolve project terms with content search, read the relevant implementation, and do not ask for paths that can be discovered in the project.",
         });
         continue;
       }
@@ -211,6 +215,13 @@ export function createAgent({
           excerpt: result.slice(0, 2_000),
           kind,
         });
+        if (call.name === "read_file" && isSpecificationFile(String(call.arguments.path))) {
+          const previousTargetCount = requiredTargets.size;
+          for (const target of extractImplementationTargets(result)) requiredTargets.add(target);
+          if (requiredTargets.size > previousTargetCount) {
+            console.log(`[discovery] requiredTargets=${[...requiredTargets].join(",")}`);
+          }
+        }
         candidateAttempts = 0;
         if (kind === "source") addedSourceEvidence = true;
         if (kind === "mutation" || kind === "verification") {
@@ -221,18 +232,37 @@ export function createAgent({
       }
 
       if (addedSourceEvidence && routing.taskType === "change" && phase === "discover") {
-        const relevance = await discovery.assessEvidence(input, evidence, history);
-        if (discovery.isRelevant(relevance)) {
+        const enteredImplement = await maybeEnterImplement();
+        if (enteredImplement) {
           phase = "implement";
-          candidateAttempts = 0;
-          logPhaseTransition(phase, relevance);
-          messages.push({ role: "system", content: implementationInstruction() });
+        } else {
+          const unreadTargets = unreadRequiredTargets(evidence, requiredTargets);
+          if (unreadTargets.length > 0) {
+            messages.push({ role: "system", content: targetInspectionInstruction(unreadTargets) });
+          }
         }
       }
 
       if (discoveryLimitRejected) {
         return unresolved(messages, "Discovery step limit reached", taskState());
       }
+    }
+
+    async function maybeEnterImplement(): Promise<boolean> {
+      if (routing.taskType !== "change" || phase !== "discover") return false;
+
+      const evidenceRelevant = await discovery.assessEvidence(input, evidence, history);
+      if (
+        !hasRequiredTargetReads(evidence, [...requiredTargets]) ||
+        !discovery.isRelevant(evidenceRelevant)
+      ) {
+        return false;
+      }
+
+      candidateAttempts = 0;
+      logPhaseTransition("implement", evidenceRelevant);
+      messages.push({ role: "system", content: implementationInstruction() });
+      return true;
     }
 
     function taskState() {
@@ -301,6 +331,56 @@ export function createAgent({
   }
 
   return { run };
+}
+
+const SOURCE_PATH_PATTERN =
+  /\b(?:[A-Za-z0-9_.-]+[\\/])+[A-Za-z0-9_.-]+\.(?:ts|tsx|js|jsx|mts|cts|mjs|cjs|py|rb|go|rs|java|kt|kts|cs|cpp|cc|cxx|c|h|hpp|php|swift|scala|vue|svelte)\b/gi;
+
+function hasRequiredTargetReads(
+  evidence: DiscoveryEvidence[],
+  requiredTargets: string[],
+): boolean {
+  return requiredTargets.every((target) =>
+    evidence.some(
+      (item) =>
+        item.tool === "read_file" && normalizePath(item.target) === normalizePath(target),
+    ),
+  );
+}
+
+function unreadRequiredTargets(
+  evidence: DiscoveryEvidence[],
+  requiredTargets: Iterable<string>,
+): string[] {
+  const readTargets = new Set(
+    evidence
+      .filter((item) => item.tool === "read_file")
+      .map((item) => normalizePath(item.target)),
+  );
+  return [...requiredTargets].filter((target) => !readTargets.has(normalizePath(target)));
+}
+
+function extractImplementationTargets(text: string): string[] {
+  const targets = new Set<string>();
+  for (const match of text.matchAll(SOURCE_PATH_PATTERN)) {
+    const index = match.index ?? 0;
+    const prefix = text.slice(Math.max(0, index - 48), index);
+    if (/\b(?:add|create)(?:\s+[A-Za-z-]+){0,3}\s*$/i.test(prefix)) continue;
+    targets.add(normalizePath(match[0]));
+  }
+  return [...targets];
+}
+
+function isSpecificationFile(path: string): boolean {
+  return /\.(?:md|markdown|mdx|rst|txt)$/i.test(path);
+}
+
+function normalizePath(path: string): string {
+  return posix.normalize(path.replace(/\\/g, "/")).replace(/^\.\//, "");
+}
+
+function targetInspectionInstruction(targets: string[]): string {
+  return `Discovery is incomplete. Successfully read these required implementation targets before making changes: ${targets.join(", ")}.`;
 }
 
 function evidenceKind(call: ToolCall, mutationVersion: number): DiscoveryEvidence["kind"] {

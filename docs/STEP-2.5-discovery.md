@@ -103,7 +103,7 @@ clarificationThreshold = 0.50
 
 Explanation acceptance requires relevance, completeness, and grounding at least `0.75`, with clarification below `0.50`. Relevant evidence with clarification at least `0.50` produces a targeted question. Other candidates continue discovery within the budgets.
 
-An evidence-only relevance call controls the transition from `discover` to `implement`; a successful file read alone does not unlock mutation.
+Both candidate-driven and tool-driven transitions from `discover` to `implement` require successful `read_file` evidence for every implementation target referenced by the request or a successfully read specification file, plus passing evidence-only relevance. Paths are normalized before coverage is checked. Failed reads do not satisfy coverage, and candidate-aware relevance cannot unlock mutation.
 
 ## Modification Completion
 

@@ -1,6 +1,7 @@
 import type {
   ChatMessage,
   ClassificationResult,
+  ClassifierBoolQuestion,
   ClassifierContext,
   ClassifierProvider,
 } from "./types.js";
@@ -33,6 +34,7 @@ export class DiscoveryGate {
     private readonly classifier: ClassifierProvider,
     private readonly acceptanceThreshold = 0.75,
     private readonly clarificationThreshold = 0.5,
+    private readonly relevance: ClassifierBoolQuestion = defaultRelevanceQuestion(),
   ) {}
 
   async route(question: string, history: ChatMessage[]): Promise<RoutingDecision> {
@@ -101,7 +103,7 @@ export class DiscoveryGate {
         evidence: evidence.slice(-8),
       },
       questions: {
-        evidence_relevant: relevanceQuestion(),
+        evidence_relevant: this.relevance,
       },
     });
     const probability = boolAnswer(result, "evidence_relevant");
@@ -127,7 +129,7 @@ export class DiscoveryGate {
         evidence: evidence.slice(-8),
       },
       questions: {
-        evidence_relevant: relevanceQuestion(),
+        evidence_relevant: this.relevance,
         candidate_complete: {
           type: "bool",
           instructions: "Judge whether the candidate completes the original request.",
@@ -203,9 +205,9 @@ export class DiscoveryGate {
   }
 }
 
-function relevanceQuestion() {
+export function defaultRelevanceQuestion(): ClassifierBoolQuestion {
   return {
-    type: "bool" as const,
+    type: "bool",
     instructions: "Judge whether the evidence contains the facts needed for the original request.",
     criteria: {
       true: "The relevant implementation or other necessary facts are present.",

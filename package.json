@@ -7,7 +7,8 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/cli.js",
     "model:serve": "\"C:/dev/github/model-training/.venv/Scripts/python.exe\" server/qwen_server.py",
-    "test": "npm run build && node dist/main.js"
+    "test": "npm run build && node dist/main.js",
+    "eval:ab": "npm run build && node dist/ab-eval.js"
   },
   "devDependencies": {
     "@types/node": "^24.19.5",

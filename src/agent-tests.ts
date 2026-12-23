@@ -428,6 +428,247 @@ export const agentTests: TestCase[] = [
       );
     },
   },
+  {
+    name: "candidate relevance flip cannot unlock implementation before required target reads",
+    run: async () => {
+      const requests: ChatRequest[] = [];
+      const reads: string[] = [];
+      const writes: string[] = [];
+      const agent = createAgent({
+        provider: fakeChat(
+          [
+            completion("", [call("read_file", { path: "temp/bug1.txt" })]),
+            completion("I read src/discovery.ts and can implement the change."),
+          ],
+          requests,
+        ),
+        classifier: fakeClassifier({
+          taskType: "change",
+          relevance: [0.554, 0.9],
+          assessments: [
+            assessment({
+              evidenceRelevant: 0.843,
+              candidateComplete: 0.18,
+              grounded: 0.832,
+              clarify: 0.173,
+            }),
+          ],
+        }),
+        tools: [
+          fakeReadTool(reads, () => "Update src/discovery.ts with the requested change."),
+          fakeWriteTool(writes),
+        ],
+        maxDiscoveryAttempts: 0,
+      });
+      const result = await quiet(() =>
+        agent.run("read temp/bug1.txt file and implement change request from this file", []),
+      );
+      assertEqual(reads.join(","), "temp/bug1.txt");
+      assertEqual(writes.length, 0);
+      assertEqual(requests.length, 2);
+      assertEqual(toolNames(requests[1]).includes("write_file"), false);
+      assertEqual(result.text.includes("Candidate retry limit reached"), true);
+      assertEqual(
+        result.messages.some(
+          (message) =>
+            message.role === "system" &&
+            message.content.includes("Discovery is incomplete") &&
+            message.content.includes("src/discovery.ts"),
+        ),
+        true,
+      );
+    },
+  },
+  {
+    name: "tool-driven transition waits for every normalized required target",
+    run: async () => {
+      const requests: ChatRequest[] = [];
+      const reads: string[] = [];
+      const writes: string[] = [];
+      const commands: string[] = [];
+      const agent = createAgent({
+        provider: fakeChat(
+          [
+            completion("", [call("read_file", { path: "temp/bug1.txt" })]),
+            completion("", [call("read_file", { path: "./src/discovery.ts" })]),
+            completion("", [call("read_file", { path: "src/agent.ts" })]),
+            completion("", [
+              call("write_file", { path: "src/discovery.ts", content: "updated" }),
+            ]),
+            completion("", [call("bash", { command: "npm test" })]),
+            completion("Implemented and tested."),
+          ],
+          requests,
+        ),
+        classifier: fakeClassifier({
+          taskType: "change",
+          relevance: [0.9, 0.9, 0.9],
+        }),
+        tools: [
+          fakeReadTool(reads, (path) =>
+            path === "temp/bug1.txt"
+              ? "Update src/discovery.ts and src/agent.ts with the requested change."
+              : "Current implementation",
+          ),
+          fakeWriteTool(writes),
+          fakeBashTool(commands),
+        ],
+      });
+      const result = await quiet(() =>
+        agent.run("read temp/bug1.txt file and implement change request from this file", []),
+      );
+      assertEqual(result.text, "Implemented and tested.");
+      assertEqual(reads.join(","), "temp/bug1.txt,./src/discovery.ts,src/agent.ts");
+      assertEqual(writes.length, 1);
+      assertEqual(commands.join(","), "npm test");
+      assertEqual(toolNames(requests[1]).includes("write_file"), false);
+      assertEqual(toolNames(requests[2]).includes("write_file"), false);
+      assertEqual(toolNames(requests[3]).includes("write_file"), true);
+    },
+  },
+  {
+    name: "candidate-driven transition uses target coverage and evidence-only relevance",
+    run: async () => {
+      const requests: ChatRequest[] = [];
+      const writes: string[] = [];
+      const contexts: ClassifierContext[] = [];
+      const agent = createAgent({
+        provider: fakeChat(
+          [
+            completion("", [call("read_file", { path: "temp/bug1.txt" })]),
+            completion("", [call("read_file", { path: "src/discovery.ts" })]),
+            completion("Ready to implement the inspected change."),
+            completion("", [
+              call("write_file", { path: "src/discovery.ts", content: "updated" }),
+            ]),
+            completion("", [call("bash", { command: "npm test" })]),
+            completion("Implemented and tested."),
+          ],
+          requests,
+        ),
+        classifier: fakeClassifier({
+          taskType: "change",
+          relevance: [0.2, 0.2, 0.9],
+          assessments: [assessment({ evidenceRelevant: 0.2 })],
+          contexts,
+        }),
+        tools: [
+          fakeReadTool([], (path) =>
+            path === "temp/bug1.txt" ? "Update src/discovery.ts." : "Current implementation",
+          ),
+          fakeWriteTool(writes),
+          fakeBashTool([]),
+        ],
+      });
+      const result = await quiet(() =>
+        agent.run("read temp/bug1.txt file and implement change request from this file", []),
+      );
+      assertEqual(result.text, "Implemented and tested.");
+      assertEqual(writes.length, 1);
+      assertEqual(toolNames(requests[2]).includes("write_file"), false);
+      assertEqual(toolNames(requests[3]).includes("write_file"), true);
+      const transitionContext = contexts
+        .filter(
+          (context) => context.questions.evidence_relevant && !context.questions.candidate_complete,
+        )
+        .at(-1);
+      assertEqual(transitionContext?.state.candidateAnswer, undefined);
+    },
+  },
+  {
+    name: "implementation targets referenced directly by the request require successful reads",
+    run: async () => {
+      const requests: ChatRequest[] = [];
+      const writes: string[] = [];
+      const agent = createAgent({
+        provider: fakeChat(
+          [
+            completion("", [call("read_file", { path: "src/agent.ts" })]),
+            completion("The change can now be implemented."),
+          ],
+          requests,
+        ),
+        classifier: fakeClassifier({
+          taskType: "change",
+          relevance: [0.9, 0.9],
+        }),
+        tools: [fakeReadTool([]), fakeWriteTool(writes)],
+        maxDiscoveryAttempts: 0,
+      });
+      await quiet(() => agent.run("Fix src/discovery.ts", []));
+      assertEqual(writes.length, 0);
+      assertEqual(requests.length, 2);
+      assertEqual(toolNames(requests[1]).includes("write_file"), false);
+    },
+  },
+  {
+    name: "failed required target reads do not satisfy transition coverage",
+    run: async () => {
+      const requests: ChatRequest[] = [];
+      const reads: string[] = [];
+      const writes: string[] = [];
+      const agent = createAgent({
+        provider: fakeChat(
+          [
+            completion("", [call("read_file", { path: "temp/bug1.txt" })]),
+            completion("", [call("read_file", { path: "src/discovery.ts" })]),
+            completion("The target was read and the change is ready."),
+          ],
+          requests,
+        ),
+        classifier: fakeClassifier({
+          taskType: "change",
+          relevance: [0.9, 0.9],
+        }),
+        tools: [
+          fakeReadTool(reads, (path) => {
+            if (path === "src/discovery.ts") throw new Error("File not found");
+            return "Update src/discovery.ts.";
+          }),
+          fakeWriteTool(writes),
+        ],
+        maxDiscoveryAttempts: 0,
+      });
+      const result = await quiet(() =>
+        agent.run("read temp/bug1.txt file and implement change request from this file", []),
+      );
+      assertEqual(reads.join(","), "temp/bug1.txt,src/discovery.ts");
+      assertEqual(writes.length, 0);
+      assertEqual(requests.length, 3);
+      assertEqual(toolNames(requests[2]).includes("write_file"), false);
+      assertEqual(result.text.includes("Candidate retry limit reached"), true);
+    },
+  },
+  {
+    name: "agent forwards custom relevanceQuestion override to classifier",
+    run: async () => {
+      const contexts: ClassifierContext[] = [];
+      const customRelevance = {
+        type: "bool" as const,
+        instructions: "Custom relevance check.",
+        criteria: {
+          true: "Target source file was read.",
+          false: "Only spec or snippet was read.",
+        },
+      };
+      const agent = createAgent({
+        provider: fakeChat([
+          completion("", [call("read_file", { path: "src/discovery.ts" })]),
+          completion("Done inspecting src/discovery.ts."),
+        ]),
+        classifier: fakeClassifier({ contexts }),
+        tools: [fakeReadTool([])],
+        relevanceQuestion: customRelevance,
+      });
+      await quiet(() => agent.run("Explain src/discovery.ts", []));
+      const assessContext = contexts[1];
+      const question = assessContext?.questions.evidence_relevant;
+      if (question?.type !== "bool") throw new Error("Expected bool evidence_relevant question");
+      assertEqual(question.instructions, customRelevance.instructions);
+      assertEqual(question.criteria.true, customRelevance.criteria.true);
+      assertEqual(question.criteria.false, customRelevance.criteria.false);
+    },
+  },
 ];
 
 function completion(text: string, toolCalls: ToolCall[] = []): Completion {
