@@ -5,6 +5,69 @@ import { createCodingTools, type ToolDefinition } from "./tools.js";
 
 export const toolTests: TestCase[] = [
   {
+    name: "read_file returns an exact numbered line range",
+    run: () =>
+      withReadTool(async (root, read) => {
+        const content = Array.from({ length: 4 }, (_, index) => `line ${index + 1}`).join("\n");
+        await writeFixture(root, "src/range.ts", content);
+        const result = await read.execute({ path: "src/range.ts", startLine: 3, lineCount: 2 });
+        assertEqual(result, "src/range.ts:3-4\n3: line 3\n4: line 4");
+      }),
+  },
+  {
+    name: "read_file preserves whole-file reads by default",
+    run: () =>
+      withReadTool(async (root, read) => {
+        await writeFixture(root, "src/whole.ts", "first\nsecond\n");
+        assertEqual(await read.execute({ path: "src/whole.ts" }), "first\nsecond\n");
+      }),
+  },
+  {
+    name: "read_file truncates at complete lines within its output limit",
+    run: () =>
+      withReadTool(async (root, read) => {
+        const content = Array.from({ length: 200 }, (_, index) =>
+          `${index + 1}: ${"x".repeat(100)}`,
+        ).join("\n");
+        await writeFixture(root, "src/large-read.ts", content);
+        const result = await read.execute({
+          path: "src/large-read.ts",
+          startLine: 1,
+          lineCount: 200,
+        });
+        const lines = result.split("\n");
+        const lastSourceLine = lines.at(-2) ?? "";
+        const endLine = Number(lastSourceLine.split(":", 1)[0]);
+        assertEqual(result.length <= 12_000, true);
+        assertEqual(lines.at(-1), "... Truncated: read output limit reached ...");
+        assertEqual(lines[0], `src/large-read.ts:1-${endLine}`);
+        assertEqual(Number.isInteger(endLine) && endLine > 0 && endLine < 200, true);
+      }),
+  },
+  {
+    name: "read_file rejects invalid ranges",
+    run: () =>
+      withReadTool(async (root, read) => {
+        await writeFixture(root, "src/range.ts", "one\ntwo\n");
+        const errors: string[] = [];
+        for (const args of [
+          { path: "src/range.ts", startLine: 0 },
+          { path: "src/range.ts", lineCount: 201 },
+          { path: "src/range.ts", startLine: 4 },
+        ]) {
+          try {
+            await read.execute(args);
+          } catch (error: unknown) {
+            errors.push(error instanceof Error ? error.message : String(error));
+          }
+        }
+        assertEqual(errors.length, 3);
+        assertEqual(errors[0], "startLine must be an integer between 1 and 9007199254740991");
+        assertEqual(errors[1], "lineCount must be an integer between 1 and 200");
+        assertEqual(errors[2], "startLine must be between 1 and 3");
+      }),
+  },
+  {
     name: "search_files matches literal text case-insensitively in sorted order",
     run: () =>
       withSearchTool(async (root, search) => {
@@ -101,16 +164,29 @@ export const toolTests: TestCase[] = [
   },
 ];
 
+async function withReadTool(
+  run: (root: string, read: ToolDefinition) => Promise<void>,
+): Promise<void> {
+  return withTool("read_file", run);
+}
+
 async function withSearchTool(
   run: (root: string, search: ToolDefinition) => Promise<void>,
 ): Promise<void> {
+  return withTool("search_files", run);
+}
+
+async function withTool(
+  name: string,
+  run: (root: string, tool: ToolDefinition) => Promise<void>,
+): Promise<void> {
   const root = await mkdtemp(join(process.cwd(), ".tools-test-"));
   try {
-    const search = createCodingTools(root).find(
-      (definition) => definition.spec.function.name === "search_files",
+    const definition = createCodingTools(root).find(
+      (candidate) => candidate.spec.function.name === name,
     );
-    if (!search) throw new Error("search_files is not registered");
-    await run(root, search);
+    if (!definition) throw new Error(`${name} is not registered`);
+    await run(root, definition);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

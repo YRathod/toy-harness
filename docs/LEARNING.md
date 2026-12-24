@@ -2,7 +2,7 @@
 
 Based on [How to Build a Coding Agent Harness](https://tej.as/blog/how-to-build-a-coding-agent-harness).
 
-Current stage: **Step 3 (active requirements; implementation pending)**, using local **Qwen2.5-7B-Instruct** for coding and **Sarvam Prism** for discovery classification.
+Current stage: **Step 3 FR-1 implemented; FR-1.1 next**, using local **Qwen2.5-7B-Instruct** for coding and **Sarvam Prism** for discovery classification.
 
 ## Roadmap
 
@@ -72,6 +72,13 @@ messages → model → tool call → harness executes → tool result → model 
 - Malformed tool output needs a correction round rather than final-answer handling.
 - `@path` prompts deliver complete requirement files without multi-line paste loss.
 
+## Step 3 FR-1: What We Learned
+
+- Search line numbers become useful evidence when `read_file` can retrieve focused, numbered ranges instead of only complete files.
+- Classifier evidence needs normalized paths, actual line ranges, and deterministic target-aware selection; recency alone can discard the required implementation.
+- Evidence budgets should bound both each chunk and the complete classifier selection.
+- Failed shell output is useful error evidence, but it must never count as successful verification.
+
 ## Context Management
 
 Every Step 1 model call resends the conversation, including previous tool output. This becomes expensive as history grows.
@@ -87,4 +94,4 @@ Step 4 adds truncation and compaction. Step 5 isolates independent work into fre
 
 ## Next Experiment
 
-Implement [Step 3](steps/step3.md), beginning with concise candidates, evidence fidelity, and finish-reason handling. Then add approval gates and global step/token budgets. Verify that denied mutations return visible ask-the-user errors without changing files.
+Implement [Step 3 FR-1.1](steps/step3.md) to ground implementation plans in current code, then add finish-reason handling and concise, score-specific candidates. Approval gates and global step/token budgets remain in Step 3B.

@@ -1,6 +1,6 @@
 # Step 3: Reliable Decisions and Safe Execution
 
-Status: **Active — requirements defined; implementation pending.**
+Status: **Active — FR-1 implemented and verified with real Qwen plus a Sarvam protocol stub; FR-1.1 through FR-6 pending.**
 
 Based on [How to Build a Coding Agent Harness](https://tej.as/blog/how-to-build-a-coding-agent-harness), Step 3 retains the original approval gates and global budgets. It also addresses evidence loss, token-limit truncation, and generic retries observed in `run/step2.5.2_2.txt`.
 

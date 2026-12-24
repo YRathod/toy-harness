@@ -640,6 +640,101 @@ export const agentTests: TestCase[] = [
     },
   },
   {
+    name: "ranged source evidence preserves path and actual line metadata",
+    run: async () => {
+      const contexts: ClassifierContext[] = [];
+      const agent = createAgent({
+        provider: fakeChat([
+          completion("", [
+            call("read_file", { path: "./src/agent.ts", startLine: 187, lineCount: 15 }),
+          ]),
+          completion("The registry looks up and executes tool definitions."),
+        ]),
+        classifier: fakeClassifier({ contexts }),
+        tools: [
+          fakeReadTool([], () =>
+            [
+              "src/agent.ts:187-201",
+              "187: const definition = registry.get(call.name);",
+              "189: result = await definition.execute(call.arguments);",
+              "201: });",
+            ].join("\n"),
+          ),
+        ],
+      });
+      await quiet(() => agent.run("Explain registry execution in src/agent.ts", []));
+      const evidence = contexts[1]?.state.evidence as DiscoveryEvidence[];
+      assertEqual(evidence[0]?.target, "src/agent.ts");
+      assertEqual(evidence[0]?.startLine, 187);
+      assertEqual(evidence[0]?.endLine, 201);
+      assertEqual(evidence[0]?.outcome, "success");
+      assertEqual(evidence[0]?.excerpt.includes("definition.execute"), true);
+    },
+  },
+  {
+    name: "failed verification preserves tail output without counting as verification",
+    run: async () => {
+      const contexts: ClassifierContext[] = [];
+      const writes: string[] = [];
+      const agent = createAgent({
+        provider: fakeChat([
+          completion("", [call("read_file", { path: "src/tools.ts" })]),
+          completion("", [call("write_file", { path: "src/new.ts", content: "export {};" })]),
+          completion("", [call("bash", { command: "npm test" })]),
+          completion("Tests passed."),
+        ]),
+        classifier: fakeClassifier({ taskType: "change", relevance: [0.9], contexts }),
+        tools: [
+          fakeReadTool([]),
+          fakeWriteTool(writes),
+          fakeTool("bash", async () => {
+            throw new Error(`${"x".repeat(2_500)}\nFINAL_FAILURE`);
+          }),
+        ],
+        maxDiscoveryAttempts: 0,
+      });
+      const result = await quiet(() => agent.run("Add src/new.ts and test it", []));
+      const evidence = contexts[2]?.state.evidence as DiscoveryEvidence[];
+      const failure = evidence.find((item) => item.outcome === "error");
+      assertEqual(writes.length, 1);
+      assertEqual(failure?.kind, "execution");
+      assertEqual(failure?.excerpt.endsWith("FINAL_FAILURE"), true);
+      assertEqual((failure?.excerpt.length ?? 0) <= 2_000, true);
+      assertEqual(evidence.some((item) => item.kind === "verification"), false);
+      assertEqual(result.text.includes("missing or stale"), true);
+    },
+  },
+  {
+    name: "classifier evidence selection preserves required targets within its total budget",
+    run: async () => {
+      const contexts: ClassifierContext[] = [];
+      const paths = [
+        ...Array.from({ length: 8 }, (_, index) => `src/other${index}.ts`),
+        "src/target.ts",
+        "src/other8.ts",
+        "src/other9.ts",
+      ];
+      const agent = createAgent({
+        provider: fakeChat([
+          ...paths.map((path) => completion("", [call("read_file", { path })])),
+          completion("Inspection complete."),
+        ]),
+        classifier: fakeClassifier({ contexts }),
+        tools: [fakeReadTool([], () => "x".repeat(2_000))],
+        maxDiscoverySteps: 20,
+      });
+      await quiet(() => agent.run("Explain src/target.ts", []));
+      const evidence = contexts[1]?.state.evidence as DiscoveryEvidence[];
+      assertEqual(evidence.length, 8);
+      assertEqual(
+        evidence.reduce((total, item) => total + item.excerpt.length, 0),
+        16_000,
+      );
+      assertEqual(evidence.some((item) => item.target === "src/target.ts"), true);
+      assertEqual(evidence.some((item) => item.target === "src/other7.ts"), false);
+    },
+  },
+  {
     name: "agent forwards custom relevanceQuestion override to classifier",
     run: async () => {
       const contexts: ClassifierContext[] = [];

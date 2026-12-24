@@ -1,6 +1,6 @@
 # Step 2.5–2.5.2: Evidence-Guided Coding Agent
 
-Status: **implemented**, with 33 passing tests and local end-to-end verification through real Qwen and a Sarvam protocol stub.
+Status: **implemented**, with Step 3 FR-1 evidence fidelity additions, 46 passing tests, and real Qwen plus Sarvam protocol-stub verification of ranged classifier evidence.
 
 ## First Principle
 
@@ -81,9 +81,11 @@ Successful results are classified as:
 - `verification`: successful `npm test` after a mutation.
 - `execution`: other successful shell commands.
 
-Failed calls remain visible to Qwen but do not count as evidence. Navigation alone cannot satisfy a request marked as requiring implementation evidence.
+Failed reads do not count as evidence or target coverage. Failed shell executions are recorded as `execution` with `outcome: "error"` so their output can inform readiness, but they never establish mutation or verification. Navigation alone cannot satisfy a request marked as requiring implementation evidence.
 
-Classifier context remains selective: recent messages, the latest eight evidence items, bounded excerpts, and a bounded candidate answer. Qwen history compaction remains Step 4 work.
+`read_file` supports optional `startLine` and `lineCount` arguments for numbered, complete-line chunks. Evidence records normalized paths, actual line ranges when available, success/error outcomes, and excerpts of at most 2,000 characters. Shell excerpts preserve the tail where failures commonly appear.
+
+Classifier evidence selection prioritizes required-target source chunks, other source chunks, mutations and verification, then navigation and other execution. It preserves deterministic chronological order within each category, includes at most 16,000 characters, and logs omitted targets. Recent messages and the candidate answer remain separately bounded. Qwen history compaction remains Step 4 work.
 
 ## Readiness Gate
 

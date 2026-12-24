@@ -15,6 +15,10 @@ const EXCLUDED_SEARCH_DIRECTORIES = new Set([
 ]);
 const SEARCH_TRUNCATION_NOTICE = "\n... Truncated: search output limit reached ...";
 const MAX_SEARCH_CONTENT_CHARS = 12_000 - SEARCH_TRUNCATION_NOTICE.length;
+const READ_TRUNCATION_NOTICE = "\n... Truncated: read output limit reached ...";
+const DEFAULT_READ_LINE_COUNT = 40;
+const MAX_READ_LINE_COUNT = 200;
+const MAX_READ_CONTENT_CHARS = 12_000;
 
 export interface ToolDefinition {
   spec: ToolSpec;
@@ -46,13 +50,32 @@ export function createCodingTools(rootDirectory: string): ToolDefinition[] {
   return [
     tool(
       "read_file",
-      "Read a UTF-8 text file from the project.",
+      "Read a UTF-8 text file. Use startLine from a search match and lineCount for focused, numbered source chunks.",
       {
         type: "object",
-        properties: { path: { type: "string", description: "Project-relative file path" } },
+        properties: {
+          path: { type: "string", description: "Project-relative file path" },
+          startLine: { type: "number", description: "First line to read; defaults to 1" },
+          lineCount: {
+            type: "number",
+            description: `Lines to read; defaults to ${DEFAULT_READ_LINE_COUNT}, maximum ${MAX_READ_LINE_COUNT}`,
+          },
+        },
         required: ["path"],
       },
-      async (args) => readFile(resolvePath(stringArg(args, "path")), "utf8"),
+      async (args) => {
+        const path = resolvePath(stringArg(args, "path"));
+        const content = await readFile(path, "utf8");
+        const startLine = optionalPositiveIntegerArg(args, "startLine");
+        const lineCount = optionalPositiveIntegerArg(args, "lineCount", MAX_READ_LINE_COUNT);
+        if (startLine === undefined && lineCount === undefined) return content;
+        return formatRangedRead(
+          content,
+          relative(root, path).split(sep).join("/"),
+          startLine ?? 1,
+          lineCount ?? DEFAULT_READ_LINE_COUNT,
+        );
+      },
     ),
     tool(
       "list_files",
@@ -184,6 +207,57 @@ export function createCodingTools(rootDirectory: string): ToolDefinition[] {
       },
     ),
   ];
+}
+
+function formatRangedRead(
+  content: string,
+  displayPath: string,
+  startLine: number,
+  lineCount: number,
+): string {
+  const lines = content.split(/\r?\n/);
+  if (startLine > lines.length) {
+    throw new Error(`startLine must be between 1 and ${lines.length}`);
+  }
+
+  const lastRequestedLine = Math.min(lines.length, startLine + lineCount - 1);
+  const selected: string[] = [];
+  let endLine = startLine - 1;
+
+  for (let lineNumber = startLine; lineNumber <= lastRequestedLine; lineNumber += 1) {
+    const line = `${lineNumber}: ${lines[lineNumber - 1]}`;
+    const header = `${displayPath}:${startLine}-${lineNumber}`;
+    const characters =
+      header.length +
+      1 +
+      [...selected, line].join("\n").length +
+      READ_TRUNCATION_NOTICE.length;
+    if (characters > MAX_READ_CONTENT_CHARS) break;
+    selected.push(line);
+    endLine = lineNumber;
+  }
+
+  if (selected.length === 0) {
+    throw new Error(`Line ${startLine} exceeds the read output limit`);
+  }
+
+  const truncated = endLine < lines.length;
+  return `${displayPath}:${startLine}-${endLine}\n${selected.join("\n")}${
+    truncated ? READ_TRUNCATION_NOTICE : ""
+  }`;
+}
+
+function optionalPositiveIntegerArg(
+  args: JsonObject,
+  name: string,
+  maximum = Number.MAX_SAFE_INTEGER,
+): number | undefined {
+  const value = args[name];
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > maximum) {
+    throw new Error(`${name} must be an integer between 1 and ${maximum}`);
+  }
+  return value;
 }
 
 async function collectSearchFiles(directory: string): Promise<string[]> {

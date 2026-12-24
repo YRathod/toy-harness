@@ -206,6 +206,20 @@ function normalizePath(path: string): string {
   return path.replace(/\\/g, "/").replace(/^\.\//, "");
 }
 
+function sourceChunk(content: string, marker: string) {
+  const lines = content.split(/\r?\n/);
+  const markerIndex = lines.findIndex((line) => line.includes(marker));
+  if (markerIndex < 0) throw new Error(`Cannot find source marker: ${marker}`);
+  const start = Math.max(0, markerIndex - 2);
+  const end = Math.min(lines.length, markerIndex + 18);
+  return {
+    excerpt: lines.slice(start, end).join("\n"),
+    startLine: start + 1,
+    endLine: end,
+    outcome: "success" as const,
+  };
+}
+
 async function buildClassifierSnapshots(root: string): Promise<ClassifierSnapshot[]> {
   const realDiscovery = await readFile(join(root, "src/discovery.ts"), "utf8");
   const candidateFromLog1 = `Based on the content of \`temp/bug1.txt\`, it seems we need to make changes to the \`src/discovery.ts\` file as described. Here's how we can implement the requested changes:
@@ -285,8 +299,8 @@ To apply these changes, I will now modify the \`src/discovery.ts\` file accordin
         {
           tool: "read_file",
           target: "src/discovery.ts",
-          excerpt: realDiscovery.slice(0, 2_000),
           kind: "source",
+          ...sourceChunk(realDiscovery, "export interface RoutingDecision"),
         },
       ],
     },

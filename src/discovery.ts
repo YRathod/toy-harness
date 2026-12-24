@@ -6,6 +6,9 @@ import type {
   ClassifierProvider,
 } from "./types.js";
 
+export const EVIDENCE_CHUNK_LIMIT = 2_000;
+const CLASSIFIER_EVIDENCE_LIMIT = 16_000;
+
 export type DiscoveryRoute = "general" | "project" | "unclear";
 export type TaskType = "explain" | "change";
 
@@ -20,6 +23,9 @@ export interface DiscoveryEvidence {
   target: string;
   excerpt: string;
   kind: "navigation" | "source" | "mutation" | "verification" | "execution";
+  startLine?: number;
+  endLine?: number;
+  outcome?: "success" | "error";
 }
 
 export interface DiscoveryAssessment {
@@ -95,12 +101,15 @@ export class DiscoveryGate {
     question: string,
     evidence: DiscoveryEvidence[],
     history: ChatMessage[],
+    requiredTargets: Iterable<string> = [],
   ): Promise<number> {
+    const selection = selectClassifierEvidence(evidence, requiredTargets);
+    logEvidenceSelection(selection);
     const result = await this.classify({
       state: {
         question,
         recentMessages: recentConversation(history),
-        evidence: evidence.slice(-8),
+        evidence: selection.items,
       },
       questions: {
         evidence_relevant: this.relevance,
@@ -119,14 +128,17 @@ export class DiscoveryGate {
     evidence: DiscoveryEvidence[],
     history: ChatMessage[],
     taskType: TaskType,
+    requiredTargets: Iterable<string> = [],
   ): Promise<DiscoveryAssessment> {
+    const selection = selectClassifierEvidence(evidence, requiredTargets);
+    logEvidenceSelection(selection);
     const result = await this.classify({
       state: {
         question,
         taskType,
         recentMessages: recentConversation(history),
         candidateAnswer: candidateAnswer.slice(0, 4_000),
-        evidence: evidence.slice(-8),
+        evidence: selection.items,
       },
       questions: {
         evidence_relevant: this.relevance,
@@ -203,6 +215,83 @@ export class DiscoveryGate {
       throw error;
     }
   }
+}
+
+interface EvidenceSelection {
+  items: DiscoveryEvidence[];
+  omitted: DiscoveryEvidence[];
+  characters: number;
+}
+
+function selectClassifierEvidence(
+  evidence: DiscoveryEvidence[],
+  requiredTargets: Iterable<string>,
+): EvidenceSelection {
+  const required = new Set([...requiredTargets].map(normalizeClassifierPath));
+  const prioritized = evidence
+    .map((item, index) => ({ item, index, rank: classifierEvidenceRank(item, required) }))
+    .sort((left, right) => left.rank - right.rank || left.index - right.index);
+
+  const selected: Array<{ item: DiscoveryEvidence; index: number }> = [];
+  const omitted: DiscoveryEvidence[] = [];
+  let characters = 0;
+
+  for (const candidate of prioritized) {
+    const item = boundClassifierChunk(candidate.item);
+    if (characters + item.excerpt.length > CLASSIFIER_EVIDENCE_LIMIT) {
+      omitted.push(candidate.item);
+      continue;
+    }
+    selected.push({ item, index: candidate.index });
+    characters += item.excerpt.length;
+  }
+
+  selected.sort((left, right) => left.index - right.index);
+  return { items: selected.map(({ item }) => item), omitted, characters };
+}
+
+function classifierEvidenceRank(item: DiscoveryEvidence, requiredTargets: Set<string>): number {
+  if (item.kind === "source" && requiredTargets.has(normalizeClassifierPath(item.target))) return 0;
+  if (item.kind === "source") return 1;
+  if (item.kind === "mutation" || item.kind === "verification" || item.outcome === "error") {
+    return 2;
+  }
+  if (item.kind === "navigation") return 3;
+  return 4;
+}
+
+function boundClassifierChunk(item: DiscoveryEvidence): DiscoveryEvidence {
+  if (item.excerpt.length <= EVIDENCE_CHUNK_LIMIT) return item;
+  const excerpt =
+    item.kind === "verification" || item.kind === "execution"
+      ? item.excerpt.slice(-EVIDENCE_CHUNK_LIMIT)
+      : item.excerpt.slice(0, EVIDENCE_CHUNK_LIMIT);
+  const bounded = { ...item, excerpt };
+
+  if (item.kind === "source" && item.startLine !== undefined && item.endLine !== undefined) {
+    const numberedLines = [...excerpt.matchAll(/(?:^|\n)(\d+): /g)];
+    if (numberedLines.length > 0) {
+      bounded.endLine = Number(numberedLines.at(-1)?.[1]);
+    } else {
+      bounded.endLine = Math.min(
+        item.endLine,
+        item.startLine + excerpt.split(/\r?\n/).length - 1,
+      );
+    }
+  }
+  return bounded;
+}
+
+function normalizeClassifierPath(path: string): string {
+  return path.replace(/\\/g, "/").replace(/^\.\//, "");
+}
+
+function logEvidenceSelection(selection: EvidenceSelection): void {
+  if (selection.omitted.length === 0) return;
+  const targets = [...new Set(selection.omitted.map((item) => item.target))].join(",");
+  console.log(
+    `[discovery] evidence_selection kept=${selection.items.length} omitted=${selection.omitted.length} characters=${selection.characters} limit=${CLASSIFIER_EVIDENCE_LIMIT} omittedTargets=${targets}`,
+  );
 }
 
 export function defaultRelevanceQuestion(): ClassifierBoolQuestion {

@@ -1,6 +1,7 @@
 import { posix } from "node:path";
 import {
   DiscoveryGate,
+  EVIDENCE_CHUNK_LIMIT,
   type DiscoveryAssessment,
   type DiscoveryEvidence,
   type TaskType,
@@ -85,6 +86,12 @@ export function createAgent({
 
       appendAssistant(messages, completion);
 
+      // Exit rules for responses without tool calls:
+      // - General requests return immediately.
+      // - Relevant evidence with unresolved user intent enters the clarification exit path.
+      // - Accepted explanations return immediately.
+      // - Accepted changes return only from implement with a mutation and current verification.
+      // - Discovery-step and candidate-retry limits return unresolved.
       if (completion.toolCalls.length === 0) {
         if (routing.route === "general") return { text: completion.text, messages };
 
@@ -100,6 +107,7 @@ export function createAgent({
             evidence,
             history,
             routing.taskType,
+            requiredTargets,
           );
           if (discovery.needsClarification(assessment)) {
             console.log("[discovery] status=clarify");
@@ -168,6 +176,7 @@ export function createAgent({
         console.log(`\n[harness → ${call.name}]\n${JSON.stringify(call.arguments, null, 2)}`);
         let result: string;
         let succeeded = false;
+        let executed = false;
         const callKey = discoveryCallKey(call);
 
         if (phase === "discover") {
@@ -190,6 +199,7 @@ export function createAgent({
 
           const definition = registry.get(call.name);
           if (!definition) throw new Error(`Unknown tool: ${call.name}`);
+          executed = true;
           result = await definition.execute(call.arguments);
           succeeded = true;
         } catch (error: unknown) {
@@ -204,17 +214,18 @@ export function createAgent({
           content: result,
         });
 
-        if (!succeeded) continue;
+        if (!succeeded) {
+          if (executed && call.name === "bash") {
+            evidence.push(createEvidence(call, result, "error", mutationVersion, "execution"));
+            console.log("[discovery] evidence=execution outcome=error");
+          }
+          continue;
+        }
 
         const kind = evidenceKind(call, mutationVersion);
         if (kind === "mutation") mutationVersion += 1;
         if (kind === "verification") verifiedVersion = mutationVersion;
-        evidence.push({
-          tool: call.name,
-          target: String(call.arguments.path ?? call.arguments.command ?? "."),
-          excerpt: result.slice(0, 2_000),
-          kind,
-        });
+        evidence.push(createEvidence(call, result, "success", mutationVersion, kind));
         if (call.name === "read_file" && isSpecificationFile(String(call.arguments.path))) {
           const previousTargetCount = requiredTargets.size;
           for (const target of extractImplementationTargets(result)) requiredTargets.add(target);
@@ -251,7 +262,12 @@ export function createAgent({
     async function maybeEnterImplement(): Promise<boolean> {
       if (routing.taskType !== "change" || phase !== "discover") return false;
 
-      const evidenceRelevant = await discovery.assessEvidence(input, evidence, history);
+      const evidenceRelevant = await discovery.assessEvidence(
+        input,
+        evidence,
+        history,
+        requiredTargets,
+      );
       if (
         !hasRequiredTargetReads(evidence, [...requiredTargets]) ||
         !discovery.isRelevant(evidenceRelevant)
@@ -381,6 +397,73 @@ function normalizePath(path: string): string {
 
 function targetInspectionInstruction(targets: string[]): string {
   return `Discovery is incomplete. Successfully read these required implementation targets before making changes: ${targets.join(", ")}.`;
+}
+
+const EVIDENCE_TRUNCATION_NOTICE = "... Truncated: evidence excerpt limit reached ...";
+
+function createEvidence(
+  call: ToolCall,
+  result: string,
+  outcome: "success" | "error",
+  mutationVersion: number,
+  kind = evidenceKind(call, mutationVersion),
+): DiscoveryEvidence {
+  const target =
+    typeof call.arguments.path === "string"
+      ? normalizePath(call.arguments.path)
+      : String(call.arguments.command ?? ".");
+  const excerpt = evidenceExcerpt(result, kind);
+  const evidence: DiscoveryEvidence = { tool: call.name, target, excerpt, kind, outcome };
+
+  if (call.name === "read_file") {
+    const range = readEvidenceRange(call, excerpt);
+    if (range) {
+      evidence.startLine = range.startLine;
+      evidence.endLine = range.endLine;
+    }
+  }
+  return evidence;
+}
+
+function evidenceExcerpt(result: string, kind: DiscoveryEvidence["kind"]): string {
+  if (result.length <= EVIDENCE_CHUNK_LIMIT) return result;
+  if (kind === "verification" || kind === "execution") {
+    return `${EVIDENCE_TRUNCATION_NOTICE}\n${result.slice(
+      -(EVIDENCE_CHUNK_LIMIT - EVIDENCE_TRUNCATION_NOTICE.length - 1),
+    )}`;
+  }
+
+  const prefix = result.slice(
+    0,
+    EVIDENCE_CHUNK_LIMIT - EVIDENCE_TRUNCATION_NOTICE.length - 1,
+  );
+  const lastNewline = prefix.lastIndexOf("\n");
+  return `${lastNewline >= 0 ? prefix.slice(0, lastNewline) : prefix}\n${EVIDENCE_TRUNCATION_NOTICE}`;
+}
+
+function readEvidenceRange(
+  call: ToolCall,
+  excerpt: string,
+): { startLine: number; endLine: number } | undefined {
+  const numberedLines = [...excerpt.matchAll(/(?:^|\n)(\d+): /g)];
+  if (numberedLines.length > 0) {
+    return {
+      startLine: Number(numberedLines[0][1]),
+      endLine: Number(numberedLines.at(-1)?.[1]),
+    };
+  }
+
+  const startLine =
+    typeof call.arguments.startLine === "number" ? call.arguments.startLine : 1;
+  const lines = excerpt.split(/\r?\n/);
+  while (
+    lines.length > 0 &&
+    (lines.at(-1) === "" || lines.at(-1) === EVIDENCE_TRUNCATION_NOTICE)
+  ) {
+    lines.pop();
+  }
+  if (lines.length === 0) return undefined;
+  return { startLine, endLine: startLine + lines.length - 1 };
 }
 
 function evidenceKind(call: ToolCall, mutationVersion: number): DiscoveryEvidence["kind"] {
