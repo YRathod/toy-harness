@@ -1,13 +1,13 @@
 import { createInterface } from "node:readline/promises";
 import { createAgent } from "./agent.js";
-import { QwenProvider } from "./provider.js";
 import { expandPrompt } from "./prompt.js";
+import { SarvamChatProvider } from "./sarvam-chat-provider.js";
 import { SarvamProvider } from "./sarvam-provider.js";
 import { createCodingTools } from "./tools.js";
 import type { ChatMessage } from "./types.js";
 
 const agent = createAgent({
-  provider: new QwenProvider(),
+  provider: new SarvamChatProvider(),
   classifier: new SarvamProvider(),
   tools: createCodingTools(process.cwd()),
 });
@@ -30,7 +30,7 @@ async function ask(input: string): Promise<boolean> {
   }
   const result = await agent.run(expanded.text, messages);
   messages = result.messages;
-  console.log(`\nqwen> ${result.text}`);
+  console.log(`\nsarvam> ${result.text}`);
   return true;
 }
 

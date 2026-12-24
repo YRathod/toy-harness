@@ -4,6 +4,7 @@ import {
   EVIDENCE_CHUNK_LIMIT,
   type DiscoveryAssessment,
   type DiscoveryEvidence,
+  type ImplementationPlan,
   type TaskType,
 } from "./discovery.js";
 import type { ToolDefinition } from "./tools.js";
@@ -14,6 +15,7 @@ import type {
   ClassifierProvider,
   Completion,
   ToolCall,
+  ToolSpec,
 } from "./types.js";
 
 interface AgentOptions {
@@ -32,6 +34,41 @@ export interface AgentResult {
 
 type Phase = "discover" | "implement";
 const DISCOVERY_TOOLS = new Set(["list_files", "search_files", "read_file"]);
+const PLAN_READY_TOOL: ToolSpec = {
+  type: "function",
+  function: {
+    name: "plan_ready",
+    description:
+      "Submit the completed discovery plan and request entry into implementation for a change task. Call only after reading all required files and when the plan covers every requested change. The harness validates the plan against collected evidence before enabling edit tools.",
+    parameters: {
+      type: "object",
+      properties: {
+        changes: {
+          type: "array",
+          description: "One entry for every file to modify.",
+          items: {
+            type: "object",
+            properties: {
+              file: { type: "string", description: "Project-relative file to modify" },
+              work: {
+                type: "array",
+                description: "Required changes to this file",
+                items: { type: "string" },
+              },
+            },
+            required: ["file", "work"],
+          },
+        },
+        verification: {
+          type: "array",
+          description: "Commands or checks proving completion",
+          items: { type: "string" },
+        },
+      },
+      required: ["changes", "verification"],
+    },
+  },
+};
 
 export function createAgent({
   provider,
@@ -58,15 +95,31 @@ export function createAgent({
         maxDiscoveryAttempts,
       );
     }
+    if (routing.taskType === "change") {
+      messages.push({ role: "system", content: discoveryInstruction() });
+    }
 
     let phase: Phase = "discover";
     let discoverySteps = 0;
     let candidateAttempts = 0;
     let mutationVersion = 0;
     let verifiedVersion = 0;
+    let planReadyWasAvailable = false;
 
     while (true) {
-      const completion = await complete(messages, phase);
+      const planReadyAvailable =
+        routing.taskType === "change" &&
+        phase === "discover" &&
+        canExposePlanReady(evidence, requiredTargets);
+      if (planReadyAvailable !== planReadyWasAvailable) {
+        if (planReadyAvailable) {
+          console.log("[discovery] plan_ready=available");
+          messages.push({ role: "system", content: planReadyInstruction() });
+        }
+        planReadyWasAvailable = planReadyAvailable;
+      }
+
+      const completion = await complete(messages, phase, planReadyAvailable);
 
       if (completion.malformed) {
         messages.push({ role: "assistant", content: completion.malformed.rawText });
@@ -79,12 +132,22 @@ export function createAgent({
         );
         messages.push({
           role: "system",
-          content: "The previous output contained a malformed tool call. Return either plain text or complete <tool_call>JSON</tool_call> blocks. Do not emit partial calls.",
+          content:
+            phase === "implement"
+              ? "The previous tool call was incomplete. Return one complete edit_file call for an existing file with exact old_text and new_text, without prose or partial markup."
+              : "The previous output contained a malformed tool call. Return either plain text or complete <tool_call>JSON</tool_call> blocks. Do not emit partial calls.",
         });
         continue;
       }
 
       appendAssistant(messages, completion);
+
+      if (completion.toolCalls.some((call) => call.name === "plan_ready")) {
+        const transition = await handlePlanReady(completion);
+        if (transition.result) return transition.result;
+        if (transition.accepted) phase = "implement";
+        continue;
+      }
 
       // Exit rules for responses without tool calls:
       // - General requests return immediately.
@@ -100,7 +163,9 @@ export function createAgent({
           evidence.length > 0 && (!routing.requiresImplementation || hasSourceEvidence);
         let assessment: DiscoveryAssessment | undefined;
 
-        if (canAssess) {
+        if (routing.taskType === "change" && phase === "discover") {
+          console.log("[discovery] status=awaiting_plan_ready");
+        } else if (canAssess) {
           assessment = await discovery.assess(
             input,
             completion.text,
@@ -116,11 +181,6 @@ export function createAgent({
               "The collected evidence cannot resolve the user's intent. Ask one concise clarifying question.",
               maxDiscoveryAttempts,
             );
-          }
-
-          if (await maybeEnterImplement()) {
-            phase = "implement";
-            continue;
           }
 
           if (discovery.accepts(assessment)) {
@@ -161,15 +221,18 @@ export function createAgent({
           role: "system",
           content:
             phase === "implement"
-              ? `The change is not complete. Mutation version: ${mutationVersion}; verified version: ${verifiedVersion}. Complete the requested edit and run npm test after the final mutation. Do not claim success without that evidence.`
+              ? `The change is not complete. Mutation version: ${mutationVersion}; verified version: ${verifiedVersion}. Use edit_file with exact old_text and new_text for existing files; use write_file only for new files. Run npm test after the final mutation and do not claim success without current verification.`
               : unreadTargets.length > 0
                 ? targetInspectionInstruction(unreadTargets)
-                : "The previous answer is not ready. Resolve project terms with content search, read the relevant implementation, and do not ask for paths that can be discovered in the project.",
+                : routing.taskType === "change"
+                  ? planReadyAvailable
+                    ? "Continue discovery as needed. When your structured plan covers every requested change, call plan_ready as the only tool call; do not announce readiness in prose."
+                    : "Continue discovery with the read tools. plan_ready becomes available after relevant source evidence and all required target reads are present."
+                  : "The previous answer is not ready. If the path is known, call read_file directly. Use search_files for text or symbols and list_files for filenames. Read the relevant implementation; do not ask for discoverable paths.",
         });
         continue;
       }
 
-      let addedSourceEvidence = false;
       let discoveryLimitRejected = false;
 
       for (const call of completion.toolCalls) {
@@ -234,7 +297,6 @@ export function createAgent({
           }
         }
         candidateAttempts = 0;
-        if (kind === "source") addedSourceEvidence = true;
         if (kind === "mutation" || kind === "verification") {
           console.log(
             `[discovery] evidence=${kind} mutationVersion=${mutationVersion} verifiedVersion=${verifiedVersion}`,
@@ -242,15 +304,10 @@ export function createAgent({
         }
       }
 
-      if (addedSourceEvidence && routing.taskType === "change" && phase === "discover") {
-        const enteredImplement = await maybeEnterImplement();
-        if (enteredImplement) {
-          phase = "implement";
-        } else {
-          const unreadTargets = unreadRequiredTargets(evidence, requiredTargets);
-          if (unreadTargets.length > 0) {
-            messages.push({ role: "system", content: targetInspectionInstruction(unreadTargets) });
-          }
+      if (routing.taskType === "change" && phase === "discover") {
+        const unreadTargets = unreadRequiredTargets(evidence, requiredTargets);
+        if (unreadTargets.length > 0) {
+          messages.push({ role: "system", content: targetInspectionInstruction(unreadTargets) });
         }
       }
 
@@ -259,26 +316,78 @@ export function createAgent({
       }
     }
 
-    async function maybeEnterImplement(): Promise<boolean> {
-      if (routing.taskType !== "change" || phase !== "discover") return false;
+    async function handlePlanReady(
+      completion: Completion,
+    ): Promise<{ accepted: boolean; result?: AgentResult }> {
+      const call = completion.toolCalls.find((candidate) => candidate.name === "plan_ready");
+      if (!call) return { accepted: false };
 
-      const evidenceRelevant = await discovery.assessEvidence(
-        input,
-        evidence,
-        history,
-        requiredTargets,
-      );
-      if (
-        !hasRequiredTargetReads(evidence, [...requiredTargets]) ||
-        !discovery.isRelevant(evidenceRelevant)
-      ) {
-        return false;
+      console.log(`\n[harness → plan_ready]\n${JSON.stringify(call.arguments, null, 2)}`);
+      if (phase === "discover") {
+        discoverySteps += 1;
+        console.log(`[discovery] step=${discoverySteps}/${maxDiscoverySteps}`);
       }
 
-      candidateAttempts = 0;
-      logPhaseTransition("implement", evidenceRelevant);
-      messages.push({ role: "system", content: implementationInstruction() });
-      return true;
+      let result = "Error: Plan not ready";
+      let accepted = false;
+      const overDiscoveryLimit = phase === "discover" && discoverySteps > maxDiscoverySteps;
+
+      if (overDiscoveryLimit) {
+        result = "Error: Discovery step limit reached";
+      } else if (routing.taskType !== "change" || phase !== "discover") {
+        result = `Error: Tool plan_ready is unavailable during ${phase} phase`;
+      } else if (completion.toolCalls.length !== 1) {
+        result = "Error: plan_ready must be the only tool call in its turn; no calls were executed";
+      } else {
+        let plan: ImplementationPlan | undefined;
+        try {
+          plan = parseImplementationPlan(call.arguments);
+        } catch (error: unknown) {
+          result = `Error: ${error instanceof Error ? error.message : String(error)}`;
+        }
+
+        if (plan) {
+          const unreadTargets = unreadRequiredTargets(evidence, requiredTargets);
+          if (!canExposePlanReady(evidence, requiredTargets)) {
+            result =
+              unreadTargets.length > 0
+                ? `Error: ${targetInspectionInstruction(unreadTargets)}`
+                : "Error: Discovery is incomplete. Read relevant source evidence before calling plan_ready.";
+          } else {
+            const assessment = await discovery.assessPlan(
+              input,
+              plan,
+              evidence,
+              history,
+              requiredTargets,
+            );
+            if (discovery.acceptsPlan(assessment)) {
+              accepted = true;
+              candidateAttempts = 0;
+              logPhaseTransition("implement");
+              result = "Plan accepted. Entering implement phase.";
+            } else {
+              result = `Error: Plan not ready. plan_complete=${assessment.planComplete}; grounded=${assessment.grounded}. Revise the plan using the collected evidence and call plan_ready again.`;
+            }
+          }
+        }
+      }
+
+      console.log(`\n[plan_ready → harness]\n${result}`);
+      messages.push({
+        role: "tool",
+        tool_call_id: call.id,
+        name: call.name,
+        content: result,
+      });
+      if (accepted) messages.push({ role: "system", content: implementationInstruction() });
+      if (overDiscoveryLimit) {
+        return {
+          accepted: false,
+          result: unresolved(messages, "Discovery step limit reached", taskState()),
+        };
+      }
+      return { accepted };
     }
 
     function taskState() {
@@ -291,16 +400,23 @@ export function createAgent({
     }
   }
 
-  async function complete(messages: ChatMessage[], phase: Phase | "none"): Promise<Completion> {
+  async function complete(
+    messages: ChatMessage[],
+    phase: Phase | "none",
+    planReadyAvailable = false,
+  ): Promise<Completion> {
     const availableTools =
       phase === "none"
         ? undefined
-        : tools
-            .filter(
-              (definition) =>
-                phase === "implement" || DISCOVERY_TOOLS.has(definition.spec.function.name),
-            )
-            .map((definition) => definition.spec);
+        : [
+            ...tools
+              .filter(
+                (definition) =>
+                  phase === "implement" || DISCOVERY_TOOLS.has(definition.spec.function.name),
+              )
+              .map((definition) => definition.spec),
+            ...(planReadyAvailable ? [PLAN_READY_TOOL] : []),
+          ];
     console.log(
       `\n[harness → model] phase=${phase} tools=${availableTools?.map((spec) => spec.function.name).join(",") ?? "none"}\n${JSON.stringify(messages, null, 2)}`,
     );
@@ -352,15 +468,47 @@ export function createAgent({
 const SOURCE_PATH_PATTERN =
   /\b(?:[A-Za-z0-9_.-]+[\\/])+[A-Za-z0-9_.-]+\.(?:ts|tsx|js|jsx|mts|cts|mjs|cjs|py|rb|go|rs|java|kt|kts|cs|cpp|cc|cxx|c|h|hpp|php|swift|scala|vue|svelte)\b/gi;
 
-function hasRequiredTargetReads(
+function parseImplementationPlan(args: ToolCall["arguments"]): ImplementationPlan {
+  if (!Array.isArray(args.changes) || args.changes.length === 0) {
+    throw new Error("plan_ready changes must contain at least one file-level change");
+  }
+  const changes = args.changes.map((value) => {
+    if (!isRecord(value) || typeof value.file !== "string" || value.file.trim().length === 0) {
+      throw new Error("plan_ready each change requires a file");
+    }
+    return {
+      file: normalizePath(value.file.trim()),
+      work: requiredStringList(value.work, "plan_ready work"),
+    };
+  });
+  return {
+    changes,
+    verification: requiredStringList(args.verification, "plan_ready verification"),
+  };
+}
+
+function requiredStringList(value: unknown, label: string): string[] {
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    value.some((item) => typeof item !== "string" || item.trim().length === 0)
+  ) {
+    throw new Error(`${label} must contain at least one non-empty string`);
+  }
+  return value.map((item) => item.trim());
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function canExposePlanReady(
   evidence: DiscoveryEvidence[],
-  requiredTargets: string[],
+  requiredTargets: Iterable<string>,
 ): boolean {
-  return requiredTargets.every((target) =>
-    evidence.some(
-      (item) =>
-        item.tool === "read_file" && normalizePath(item.target) === normalizePath(target),
-    ),
+  return (
+    evidence.some((item) => item.kind === "source") &&
+    unreadRequiredTargets(evidence, requiredTargets).length === 0
   );
 }
 
@@ -487,12 +635,20 @@ function discoveryCallKey(call: ToolCall): string {
   return `${call.name}:${JSON.stringify(normalized)}`;
 }
 
-function implementationInstruction(): string {
-  return "Relevant implementation evidence is available. Complete the requested change and run npm test after the final mutation. Do not claim success without mutation and current verification evidence.";
+function discoveryInstruction(): string {
+  return "Inspect the request and current implementation with the available read tools. A structured plan-submission tool becomes available only after relevant source evidence and all required target reads are present. Do not announce implementation readiness in prose.";
 }
 
-function logPhaseTransition(phase: Phase, relevance: number): void {
-  console.log(`[discovery] phase=${phase} evidence_relevant=${relevance}`);
+function planReadyInstruction(): string {
+  return "Required target evidence is available and plan_ready is now enabled. When your plan covers every requested change, call it with every file to modify, its required changes, and verification steps as the only tool call in that turn. If accepted, use edit_file with exact old_text and new_text on the next turn. If rejected, continue discovery or revise the plan using the feedback.";
+}
+
+function implementationInstruction(): string {
+  return "The implementation plan is accepted. Use edit_file with exact old_text and new_text for existing files; use write_file only for new files. Complete the planned changes and run npm test after the final mutation. Do not claim success without mutation and current verification evidence.";
+}
+
+function logPhaseTransition(phase: Phase): void {
+  console.log(`[discovery] phase=${phase} plan_ready=accepted`);
 }
 
 function unresolved(

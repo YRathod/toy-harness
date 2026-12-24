@@ -3,6 +3,7 @@ import type {
   DiscoveryAssessment,
   DiscoveryEvidence,
   DiscoveryRoute,
+  PlanAssessment,
   TaskType,
 } from "./discovery.js";
 import { assertEqual, type TestCase } from "./harness.js";
@@ -30,6 +31,7 @@ interface FakeClassifierOptions {
   requiresImplementation?: boolean;
   relevance?: number[];
   assessments?: DiscoveryAssessment[];
+  planAssessments?: PlanAssessment[];
   contexts?: ClassifierContext[];
 }
 
@@ -299,7 +301,7 @@ export const agentTests: TestCase[] = [
     },
   },
   {
-    name: "relevant evidence unlocks implementation and npm test completes a change",
+    name: "accepted plan unlocks implementation and npm test completes a change",
     run: async () => {
       const requests: ChatRequest[] = [];
       const writes: string[] = [];
@@ -308,6 +310,7 @@ export const agentTests: TestCase[] = [
         provider: fakeChat(
           [
             completion("", [call("read_file", { path: "src/tools.ts" })]),
+            completion("", [planReady()]),
             completion("", [call("write_file", { path: "src/new.ts", content: "export {};" })]),
             completion("", [call("bash", { command: "npm test" })]),
             completion("Implemented and tested the change."),
@@ -321,8 +324,17 @@ export const agentTests: TestCase[] = [
       assertEqual(result.text, "Implemented and tested the change.");
       assertEqual(writes.length, 1);
       assertEqual(commands.join(","), "npm test");
+      assertEqual(
+        result.messages.filter(
+          (message) => message.role === "system" && message.content.includes("plan_ready is now enabled"),
+        ).length,
+        1,
+      );
       assertEqual(toolNames(requests[0]).includes("write_file"), false);
-      assertEqual(toolNames(requests[1]).includes("write_file"), true);
+      assertEqual(toolNames(requests[0]).includes("plan_ready"), false);
+      assertEqual(toolNames(requests[1]).includes("write_file"), false);
+      assertEqual(toolNames(requests[1]).includes("plan_ready"), true);
+      assertEqual(toolNames(requests[2]).includes("write_file"), true);
     },
   },
   {
@@ -335,6 +347,7 @@ export const agentTests: TestCase[] = [
           [
             completion("", [call("write_file", { path: "src/bad.ts", content: "bad" })]),
             completion("", [call("read_file", { path: "src/tools.ts" })]),
+            completion("", [planReady(["src/good.ts"])]),
             completion("", [call("write_file", { path: "src/good.ts", content: "good" })]),
             completion("", [call("bash", { command: "npm test" })]),
             completion("Implemented and tested."),
@@ -365,6 +378,7 @@ export const agentTests: TestCase[] = [
         provider: fakeChat([
           completion("", [call("read_file", { path: "src/tools.ts" })]),
           completion("The change is complete."),
+          completion("", [planReady()]),
           completion("", [call("write_file", { path: "src/new.ts", content: "export {};" })]),
           completion("", [call("bash", { command: "npm test" })]),
           completion("Implemented and tested."),
@@ -386,6 +400,7 @@ export const agentTests: TestCase[] = [
       const agent = createAgent({
         provider: fakeChat([
           completion("", [call("read_file", { path: "src/tools.ts" })]),
+          completion("", [planReady(["src/a.ts", "src/b.ts"])]),
           completion("", [call("write_file", { path: "src/a.ts", content: "a" })]),
           completion("", [call("bash", { command: "npm test" })]),
           completion("", [call("write_file", { path: "src/b.ts", content: "b" })]),
@@ -467,6 +482,7 @@ export const agentTests: TestCase[] = [
       assertEqual(writes.length, 0);
       assertEqual(requests.length, 2);
       assertEqual(toolNames(requests[1]).includes("write_file"), false);
+      assertEqual(toolNames(requests[1]).includes("plan_ready"), false);
       assertEqual(result.text.includes("Candidate retry limit reached"), true);
       assertEqual(
         result.messages.some(
@@ -480,7 +496,7 @@ export const agentTests: TestCase[] = [
     },
   },
   {
-    name: "tool-driven transition waits for every normalized required target",
+    name: "plan_ready waits for every normalized required target",
     run: async () => {
       const requests: ChatRequest[] = [];
       const reads: string[] = [];
@@ -492,6 +508,7 @@ export const agentTests: TestCase[] = [
             completion("", [call("read_file", { path: "temp/bug1.txt" })]),
             completion("", [call("read_file", { path: "./src/discovery.ts" })]),
             completion("", [call("read_file", { path: "src/agent.ts" })]),
+            completion("", [planReady(["src/discovery.ts", "src/agent.ts"])]),
             completion("", [
               call("write_file", { path: "src/discovery.ts", content: "updated" }),
             ]),
@@ -522,12 +539,16 @@ export const agentTests: TestCase[] = [
       assertEqual(writes.length, 1);
       assertEqual(commands.join(","), "npm test");
       assertEqual(toolNames(requests[1]).includes("write_file"), false);
+      assertEqual(toolNames(requests[1]).includes("plan_ready"), false);
       assertEqual(toolNames(requests[2]).includes("write_file"), false);
-      assertEqual(toolNames(requests[3]).includes("write_file"), true);
+      assertEqual(toolNames(requests[2]).includes("plan_ready"), false);
+      assertEqual(toolNames(requests[3]).includes("write_file"), false);
+      assertEqual(toolNames(requests[3]).includes("plan_ready"), true);
+      assertEqual(toolNames(requests[4]).includes("write_file"), true);
     },
   },
   {
-    name: "candidate-driven transition uses target coverage and evidence-only relevance",
+    name: "plan_ready assesses the structured plan only on the explicit signal",
     run: async () => {
       const requests: ChatRequest[] = [];
       const writes: string[] = [];
@@ -537,7 +558,7 @@ export const agentTests: TestCase[] = [
           [
             completion("", [call("read_file", { path: "temp/bug1.txt" })]),
             completion("", [call("read_file", { path: "src/discovery.ts" })]),
-            completion("Ready to implement the inspected change."),
+            completion("", [planReady(["src/discovery.ts"])]),
             completion("", [
               call("write_file", { path: "src/discovery.ts", content: "updated" }),
             ]),
@@ -546,12 +567,7 @@ export const agentTests: TestCase[] = [
           ],
           requests,
         ),
-        classifier: fakeClassifier({
-          taskType: "change",
-          relevance: [0.2, 0.2, 0.9],
-          assessments: [assessment({ evidenceRelevant: 0.2 })],
-          contexts,
-        }),
+        classifier: fakeClassifier({ taskType: "change", contexts }),
         tools: [
           fakeReadTool([], (path) =>
             path === "temp/bug1.txt" ? "Update src/discovery.ts." : "Current implementation",
@@ -566,13 +582,17 @@ export const agentTests: TestCase[] = [
       assertEqual(result.text, "Implemented and tested.");
       assertEqual(writes.length, 1);
       assertEqual(toolNames(requests[2]).includes("write_file"), false);
+      assertEqual(toolNames(requests[2]).includes("plan_ready"), true);
       assertEqual(toolNames(requests[3]).includes("write_file"), true);
-      const transitionContext = contexts
-        .filter(
+      const planContext = contexts.find((context) => context.questions.plan_complete);
+      assertEqual(String(planContext?.state.implementationPlan).includes("src/discovery.ts"), true);
+      assertEqual(planContext?.state.candidateAnswer, undefined);
+      assertEqual(
+        contexts.some(
           (context) => context.questions.evidence_relevant && !context.questions.candidate_complete,
-        )
-        .at(-1);
-      assertEqual(transitionContext?.state.candidateAnswer, undefined);
+        ),
+        false,
+      );
     },
   },
   {
@@ -640,6 +660,147 @@ export const agentTests: TestCase[] = [
     },
   },
   {
+    name: "plan_ready emitted before source evidence is rejected without classification",
+    run: async () => {
+      const requests: ChatRequest[] = [];
+      const contexts: ClassifierContext[] = [];
+      const writes: string[] = [];
+      const agent = createAgent({
+        provider: fakeChat(
+          [completion("", [planReady()]), completion("I need to inspect the project first.")],
+          requests,
+        ),
+        classifier: fakeClassifier({ taskType: "change", contexts }),
+        tools: [fakeReadTool([]), fakeWriteTool(writes)],
+        maxDiscoveryAttempts: 0,
+      });
+      await quiet(() => agent.run("Add src/new.ts", []));
+      assertEqual(toolNames(requests[0]).includes("plan_ready"), false);
+      assertEqual(writes.length, 0);
+      assertEqual(contexts.some((context) => context.questions.plan_complete), false);
+      assertEqual(
+        requests[1].messages.some(
+          (message) =>
+            message.role === "tool" && message.content.includes("Read relevant source evidence"),
+        ),
+        true,
+      );
+    },
+  },
+  {
+    name: "plan_ready rejects unread targets without invoking plan classification",
+    run: async () => {
+      const requests: ChatRequest[] = [];
+      const contexts: ClassifierContext[] = [];
+      const writes: string[] = [];
+      const agent = createAgent({
+        provider: fakeChat(
+          [
+            completion("", [call("read_file", { path: "temp/bug1.txt" })]),
+            completion("", [planReady(["src/discovery.ts"])]),
+            completion("I could not complete the discovery."),
+          ],
+          requests,
+        ),
+        classifier: fakeClassifier({ taskType: "change", contexts }),
+        tools: [
+          fakeReadTool([], () => "Update src/discovery.ts."),
+          fakeWriteTool(writes),
+        ],
+        maxDiscoveryAttempts: 0,
+      });
+      await quiet(() =>
+        agent.run("read temp/bug1.txt file and implement change request from this file", []),
+      );
+      assertEqual(writes.length, 0);
+      assertEqual(requests.length, 3);
+      assertEqual(toolNames(requests[1]).includes("plan_ready"), false);
+      assertEqual(contexts.some((context) => context.questions.plan_complete), false);
+      assertEqual(
+        requests[1].messages.some(
+          (message) =>
+            message.role === "system" && message.content.includes("src/discovery.ts"),
+        ),
+        true,
+      );
+    },
+  },
+  {
+    name: "rejected plan requires revision before implementation",
+    run: async () => {
+      const requests: ChatRequest[] = [];
+      const writes: string[] = [];
+      const contexts: ClassifierContext[] = [];
+      const agent = createAgent({
+        provider: fakeChat(
+          [
+            completion("", [call("read_file", { path: "src/discovery.ts" })]),
+            completion("", [planReady(["src/discovery.ts"])]),
+            completion("", [planReady(["src/discovery.ts"])]),
+            completion("", [
+              call("write_file", { path: "src/discovery.ts", content: "updated" }),
+            ]),
+            completion("", [call("bash", { command: "npm test" })]),
+            completion("Implemented and tested."),
+          ],
+          requests,
+        ),
+        classifier: fakeClassifier({
+          taskType: "change",
+          planAssessments: [{ planComplete: 0.2, grounded: 0.95 }],
+          contexts,
+        }),
+        tools: [fakeReadTool([]), fakeWriteTool(writes), fakeBashTool([])],
+      });
+      const result = await quiet(() => agent.run("Fix src/discovery.ts", []));
+      assertEqual(result.text, "Implemented and tested.");
+      assertEqual(writes.length, 1);
+      assertEqual(contexts.filter((context) => context.questions.plan_complete).length, 2);
+      assertEqual(toolNames(requests[2]).includes("plan_ready"), true);
+      assertEqual(toolNames(requests[2]).includes("write_file"), false);
+      assertEqual(toolNames(requests[3]).includes("write_file"), true);
+      assertEqual(
+        result.messages.some(
+          (message) => message.role === "tool" && message.content.includes("Plan not ready"),
+        ),
+        true,
+      );
+    },
+  },
+  {
+    name: "plan_ready rejects batched calls without executing mutations",
+    run: async () => {
+      const writes: string[] = [];
+      const contexts: ClassifierContext[] = [];
+      const agent = createAgent({
+        provider: fakeChat([
+          completion("", [call("read_file", { path: "src/tools.ts" })]),
+          completion("", [
+            planReady(),
+            call("write_file", { path: "src/bad.ts", content: "bad" }),
+          ]),
+          completion("", [planReady()]),
+          completion("", [call("write_file", { path: "src/good.ts", content: "good" })]),
+          completion("", [call("bash", { command: "npm test" })]),
+          completion("Implemented and tested."),
+        ]),
+        classifier: fakeClassifier({ taskType: "change", contexts }),
+        tools: [fakeReadTool([]), fakeWriteTool(writes), fakeBashTool([])],
+      });
+      const result = await quiet(() => agent.run("Add src/good.ts", []));
+      assertEqual(result.text, "Implemented and tested.");
+      assertEqual(writes.join(","), "src/good.ts");
+      assertEqual(contexts.filter((context) => context.questions.plan_complete).length, 1);
+      assertEqual(
+        result.messages.some(
+          (message) =>
+            message.role === "tool" && message.content.includes("must be the only tool call"),
+        ),
+        true,
+      );
+    },
+  },
+  {
     name: "ranged source evidence preserves path and actual line metadata",
     run: async () => {
       const contexts: ClassifierContext[] = [];
@@ -679,6 +840,7 @@ export const agentTests: TestCase[] = [
       const agent = createAgent({
         provider: fakeChat([
           completion("", [call("read_file", { path: "src/tools.ts" })]),
+          completion("", [planReady()]),
           completion("", [call("write_file", { path: "src/new.ts", content: "export {};" })]),
           completion("", [call("bash", { command: "npm test" })]),
           completion("Tests passed."),
@@ -783,6 +945,13 @@ function call(name: string, args: ToolCall["arguments"]): ToolCall {
   return { id: `call-${name}-${JSON.stringify(args)}`, name, arguments: args };
 }
 
+function planReady(files: string[] = ["src/new.ts"]): ToolCall {
+  return call("plan_ready", {
+    changes: files.map((file) => ({ file, work: [`Update ${file} as requested`] })),
+    verification: ["npm test"],
+  });
+}
+
 function fakeChat(completions: Completion[], requests: ChatRequest[] = []): ChatProvider {
   let index = 0;
   return {
@@ -800,9 +969,11 @@ function fakeClassifier(options: FakeClassifierOptions): ClassifierProvider {
   const taskType = options.taskType ?? "explain";
   const requiresImplementation = options.requiresImplementation ?? true;
   const assessments = options.assessments ?? [];
+  const planAssessments = options.planAssessments ?? [];
   const relevance = options.relevance ?? [];
   const contexts = options.contexts ?? [];
   let assessmentIndex = 0;
+  let planAssessmentIndex = 0;
   let relevanceIndex = 0;
   return {
     classify: async (context) => {
@@ -822,6 +993,16 @@ function fakeClassifier(options: FakeClassifierOptions): ClassifierProvider {
             confidence: 1,
           },
           requiresImplementation: bool(requiresImplementation ? 1 : 0),
+        });
+      }
+      if (context.questions.plan_complete) {
+        const value = planAssessments[planAssessmentIndex++] ?? {
+          planComplete: 0.95,
+          grounded: 0.95,
+        };
+        return classification({
+          plan_complete: bool(value.planComplete),
+          grounded: bool(value.grounded),
         });
       }
       if (context.questions.evidence_relevant && !context.questions.candidate_complete) {

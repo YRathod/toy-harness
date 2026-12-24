@@ -2,7 +2,7 @@
 
 Based on [How to Build a Coding Agent Harness](https://tej.as/blog/how-to-build-a-coding-agent-harness).
 
-Current stage: **Step 3 FR-1 implemented; FR-1.1 next**, using local **Qwen2.5-7B-Instruct** for coding and **Sarvam Prism** for discovery classification.
+Current stage: **Step 3 FR-1 implemented; FR-1.1 next**, using Sarvam-hosted **Qwen 3.8 27B** for coding and **Sarvam Prism** for discovery classification.
 
 ## Roadmap
 
@@ -71,6 +71,12 @@ messages → model → tool call → harness executes → tool result → model 
 - Duplicate suppression and a discovery-step cap prevent retry resets from creating unbounded exploration.
 - Malformed tool output needs a correction round rather than final-answer handling.
 - `@path` prompts deliver complete requirement files without multi-line paste loss.
+
+## `plan_ready` Transition: What We Learned
+
+- Premature or invalid tool calls are expected even with strong models; prompts alone cannot guarantee correct invocation timing.
+- **State-dependent tool exposure**, also called dynamic tool exposure or capability gating, advertises transition tools only after deterministic prerequisites pass. This reduces premature calls and guides the model toward valid next actions.
+- Dynamic exposure does not replace harness-side validation. The harness must still reject tools emitted outside the current state and return corrective feedback.
 
 ## Step 3 FR-1: What We Learned
 

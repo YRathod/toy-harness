@@ -35,6 +35,16 @@ export interface DiscoveryAssessment {
   clarify: number;
 }
 
+export interface ImplementationPlan {
+  changes: Array<{ file: string; work: string[] }>;
+  verification: string[];
+}
+
+export interface PlanAssessment {
+  planComplete: number;
+  grounded: number;
+}
+
 export class DiscoveryGate {
   constructor(
     private readonly classifier: ClassifierProvider,
@@ -122,6 +132,51 @@ export class DiscoveryGate {
     return probability;
   }
 
+  async assessPlan(
+    question: string,
+    plan: ImplementationPlan,
+    evidence: DiscoveryEvidence[],
+    history: ChatMessage[],
+    requiredTargets: Iterable<string> = [],
+  ): Promise<PlanAssessment> {
+    const selection = selectClassifierEvidence(evidence, requiredTargets);
+    logEvidenceSelection(selection);
+    const result = await this.classify({
+      state: {
+        question,
+        recentMessages: recentConversation(history),
+        implementationPlan: JSON.stringify(plan).slice(0, 4_000),
+        evidence: selection.items,
+      },
+      questions: {
+        plan_complete: {
+          type: "bool",
+          instructions: "Judge whether the implementation plan covers the original request.",
+          criteria: {
+            true: "Every requested change is mapped to concrete file-level work and the plan includes verification.",
+            false: "Requested work or affected files are missing, or the plan only restates the request.",
+          },
+        },
+        grounded: {
+          type: "bool",
+          instructions: "Check whether the plan is supported by the collected evidence.",
+          criteria: {
+            true: "Planned files and current-code assumptions are supported by the evidence.",
+            false: "The plan contains unsupported current-code assumptions or targets the wrong implementation.",
+          },
+        },
+      },
+    });
+    const assessment = {
+      planComplete: boolAnswer(result, "plan_complete"),
+      grounded: boolAnswer(result, "grounded"),
+    };
+    console.log(
+      `[discovery] plan_complete=${assessment.planComplete} grounded=${assessment.grounded} threshold=${this.acceptanceThreshold}`,
+    );
+    return assessment;
+  }
+
   async assess(
     question: string,
     candidateAnswer: string,
@@ -181,6 +236,13 @@ export class DiscoveryGate {
       `[discovery] acceptanceThreshold=${this.acceptanceThreshold} clarificationThreshold=${this.clarificationThreshold}`,
     );
     return assessment;
+  }
+
+  acceptsPlan(assessment: PlanAssessment): boolean {
+    return (
+      assessment.planComplete >= this.acceptanceThreshold &&
+      assessment.grounded >= this.acceptanceThreshold
+    );
   }
 
   accepts(assessment: DiscoveryAssessment): boolean {

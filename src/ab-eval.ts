@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createAgent } from "./agent.js";
 import { defaultRelevanceQuestion, type DiscoveryEvidence } from "./discovery.js";
-import { QwenProvider } from "./provider.js";
+import { SarvamChatProvider } from "./sarvam-chat-provider.js";
 import { SarvamProvider } from "./sarvam-provider.js";
 import { createCodingTools, type ToolDefinition } from "./tools.js";
 import type {
@@ -379,7 +379,7 @@ async function runSingleTrial(
   const start = Date.now();
   const workDir = await createIsolatedWorkspace(sourceRoot, scenario);
   const targetNormalized = normalizePath(scenario.targetFile);
-  const baseChat = new QwenProvider();
+  const baseChat = new SarvamChatProvider();
   const baseClassifier = new SarvamProvider();
 
   let steps = 0;

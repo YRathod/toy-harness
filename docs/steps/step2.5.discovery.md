@@ -1,6 +1,6 @@
 # Step 2.5–2.5.2: Evidence-Guided Coding Agent
 
-Status: **implemented**, with Step 3 FR-1 evidence fidelity additions, 46 passing tests, and real Qwen plus Sarvam protocol-stub verification of ranged classifier evidence.
+Status: **implemented**, with Step 3 FR-1 evidence fidelity additions, explicit `plan_ready` transitions with state-dependent exposure, Sarvam-hosted Qwen chat, 53 passing tests, and real Qwen plus Sarvam protocol-stub verification of ranged classifier evidence.
 
 ## First Principle
 
@@ -19,7 +19,9 @@ DISCOVER: list_files / search_files / read_file
     ↓
 explain → four-score readiness gate
     ↓
-change + relevant evidence → IMPLEMENT
+change → plan_ready(changes, verification)
+    ↓
+target coverage + plan completeness + grounding → IMPLEMENT
     ↓
 write_file / edit_file / bash
     ↓
@@ -28,14 +30,15 @@ mutation + current npm test + readiness gate
 answer / inspect more / clarify / honest bounded fallback
 ```
 
-Qwen generates responses and tool calls. Sarvam Prism supplies routing and readiness decisions. The harness enforces phases, budgets, evidence requirements, and final acceptance.
+Sarvam-hosted Qwen 3.8 27B generates responses and native tool calls. Sarvam Prism supplies routing and readiness decisions. The harness enforces phases, budgets, evidence requirements, and final acceptance.
 
 ## Components
 
 - `src/agent.ts`: per-run state machine, tool boundaries, duplicate suppression, evidence tracking, and completion gates.
-- `src/discovery.ts`: routing, evidence-only relevance, four readiness dimensions, and thresholds.
+- `src/discovery.ts`: routing, evidence relevance, plan validation, four candidate-readiness dimensions, and thresholds.
 - `src/tools.ts`: coding tools, including bounded project-confined `search_files`.
-- `src/provider.ts`: Qwen transport, complete tool-call parsing, and malformed-output signaling.
+- `src/provider.ts`: local Qwen transport and shared text tool-call parsing.
+- `src/sarvam-chat-provider.ts`: Sarvam V2 chat transport, hosted Qwen configuration, native tool-call parsing, and OpenAI-compatible history conversion.
 - `src/sarvam-provider.ts`: Sarvam System One transport and typed response parsing.
 - `src/prompt.ts`: project-confined `@path` expansion.
 - `src/cli.ts`: provider injection and complete prompt delivery.
@@ -53,7 +56,7 @@ General questions default to explanation without project-evidence requirements. 
 
 ## Discovery Boundaries
 
-Each project run begins in `discover` with only `list_files`, `search_files`, and `read_file` advertised. Mutation or shell calls emitted during this phase return visible errors without executing.
+Each project run begins in `discover` with `list_files`, `search_files`, and `read_file` advertised. The internal `plan_ready` transition tool is advertised to change tasks only after relevant source evidence exists and every required target has a successful read. A one-time unlock message announces its availability; newly discovered unread targets can hide it again. Mutation or shell calls emitted during this phase return visible errors without executing.
 
 Discovery state includes:
 
@@ -89,7 +92,7 @@ Classifier evidence selection prioritizes required-target source chunks, other s
 
 ## Readiness Gate
 
-Project candidates are assessed with four `bool` questions:
+Explanation candidates and implementation completion claims are assessed with four `bool` questions:
 
 - `evidence_relevant`: necessary implementation or facts are present.
 - `candidate_complete`: the candidate directly completes the request.
@@ -105,7 +108,28 @@ clarificationThreshold = 0.50
 
 Explanation acceptance requires relevance, completeness, and grounding at least `0.75`, with clarification below `0.50`. Relevant evidence with clarification at least `0.50` produces a targeted question. Other candidates continue discovery within the budgets.
 
-Both candidate-driven and tool-driven transitions from `discover` to `implement` require successful `read_file` evidence for every implementation target referenced by the request or a successfully read specification file, plus passing evidence-only relevance. Paths are normalized before coverage is checked. Failed reads do not satisfy coverage, and candidate-aware relevance cannot unlock mutation.
+Change-task discovery ends with an explicit `plan_ready` tool call, not a prose readiness claim or an automatic evidence assessment after each read. The tool must be the only call in its turn and uses:
+
+```ts
+{
+  changes: Array<{
+    file: string;
+    work: string[];
+  }>;
+  verification: string[];
+}
+```
+
+This state-dependent tool exposure reduces premature submissions. The handler independently enforces the same prerequisites, so a model-emitted `plan_ready` while the tool is hidden is rejected without plan classification. A rejected plan remains available for revision while coverage stays satisfied.
+
+The tool description instructs the model to call only after reading all required files and when every requested change is covered. On this signal, and only on this signal, the harness evaluates the transition:
+
+1. Validate the plan shape and require at least one file-level change and verification step.
+2. Require successful `read_file` evidence for every implementation target referenced by the request or a successfully read specification file. Normalize paths before coverage checks; failed reads do not satisfy coverage.
+3. Ask Sarvam whether the structured plan is complete and grounded against the original request and selected evidence. Both scores must be at least `0.75`.
+4. If accepted, record the tool result, enter `implement`, and expose mutation tools on the next model turn. If rejected, remain in `discover` and return the unread targets or failed plan dimensions without executing any batched mutation.
+
+The plan is candidate content, not factual evidence. The harness does not run discovery-completion relevance checks after each source read or prose response, and text such as "Steps to Implement Changes" cannot authorize implementation. `edit_file` remains the preferred mutation for existing files, using exact `old_text` and `new_text`; `write_file` is reserved for new files.
 
 ## Modification Completion
 
@@ -139,31 +163,33 @@ The Qwen parser detects unclosed blocks, invalid JSON, and invalid call shapes. 
 
 ## Provider Configuration
 
-`SarvamProvider` uses:
+`SarvamChatProvider` generates coding responses and tool calls using:
 
-- Model: `sarvam-prism`
-- Default endpoint: `https://api.sarvam.ai/v2/systemone`
+- Model: `qwen38-27b`, overridable with `SARVAM_CHAT_MODEL`
+- Default endpoint: `https://api.sarvam.ai/v2/chat/completions`
 - Authentication: `SARVAM_API_KEY` in the `api-subscription-key` header
+- Reasoning: `none` by default for lower latency
 - Optional endpoint override: `SARVAM_BASE_URL`
 
-With the live provider, selected recent messages, the current question, candidate answers, and tool excerpts are sent to Sarvam.
+`SarvamProvider` classifies with `sarvam-prism` at `https://api.sarvam.ai/v2/systemone`, using the same API key and endpoint override. With the live providers, chat history and tool definitions go to Sarvam Chat Completions; selected recent messages, the current question, candidate answers, implementation plans, and tool excerpts go to Sarvam System One.
 
 ## Logging
 
 The CLI exposes:
 
-- Qwen and Sarvam requests/responses.
+- Sarvam chat and Prism requests/responses.
 - Route, task type, and implementation-evidence decisions.
 - Phase and discovery-step usage.
 - Tool calls, results, and duplicate rejections.
-- Four readiness scores and thresholds.
+- Four candidate-readiness scores and thresholds.
+- `plan_ready` submissions, plan completeness and grounding scores, and transition decisions.
 - Mutation and verification versions.
 - Malformed-call corrections and `@path` expansions.
 - Final acceptance, clarification, continuation, or bounded fallback.
 
 ## Verification
 
-`npm test` reports **33 passed, 0 failed**.
+`npm test` reports **53 passed, 0 failed**.
 
 Local end-to-end runs with real Qwen and a Sarvam protocol stub verified:
 
