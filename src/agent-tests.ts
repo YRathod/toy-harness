@@ -17,6 +17,7 @@ import type {
   ClassifierProvider,
   CompleteOptions,
   Completion,
+  TokenUsage,
   ToolCall,
 } from "./types.js";
 
@@ -29,6 +30,7 @@ interface FakeClassifierOptions {
   route?: DiscoveryRoute;
   taskType?: TaskType;
   requiresImplementation?: boolean;
+  requiresCurrentCode?: boolean;
   relevance?: number[];
   assessments?: DiscoveryAssessment[];
   planAssessments?: PlanAssessment[];
@@ -326,7 +328,7 @@ export const agentTests: TestCase[] = [
       assertEqual(commands.join(","), "npm test");
       assertEqual(
         result.messages.filter(
-          (message) => message.role === "system" && message.content.includes("plan_ready is now enabled"),
+          (message) => message.role === "system" && message.content.includes("plan_ready is enabled"),
         ).length,
         1,
       );
@@ -335,6 +337,68 @@ export const agentTests: TestCase[] = [
       assertEqual(toolNames(requests[1]).includes("write_file"), false);
       assertEqual(toolNames(requests[1]).includes("plan_ready"), true);
       assertEqual(toolNames(requests[2]).includes("write_file"), true);
+    },
+  },
+  {
+    name: "accepted plan switches from discovery to implementation provider",
+    run: async () => {
+      const discoveryRequests: ChatRequest[] = [];
+      const implementationRequests: ChatRequest[] = [];
+      const writes: string[] = [];
+      const commands: string[] = [];
+      const agent = createAgent({
+        provider: fakeChat(
+          [
+            completion("", [call("read_file", { path: "src/tools.ts" })], {
+              inputTokens: 100,
+              outputTokens: 10,
+            }),
+            completion("", [planReady()], { inputTokens: 110, outputTokens: 20 }),
+          ],
+          discoveryRequests,
+        ),
+        implementationProvider: fakeChat(
+          [
+            completion("", [call("write_file", { path: "src/new.ts", content: "export {};" })], {
+              inputTokens: 200,
+              outputTokens: 30,
+            }),
+            completion("", [call("bash", { command: "npm test" })], {
+              inputTokens: 210,
+              outputTokens: 40,
+            }),
+            completion("Implemented and tested the change.", [], {
+              inputTokens: 220,
+              outputTokens: 50,
+            }),
+          ],
+          implementationRequests,
+        ),
+        classifier: fakeClassifier({ taskType: "change", relevance: [0.9] }),
+        tools: [fakeReadTool([]), fakeWriteTool(writes), fakeBashTool(commands)],
+      });
+
+      const result = await quiet(() => agent.run("Add src/new.ts and test it", []));
+
+      assertEqual(result.text, "Implemented and tested the change.");
+      assertEqual(discoveryRequests.length, 2);
+      assertEqual(implementationRequests.length, 3);
+      assertEqual(toolNames(discoveryRequests[1]).includes("plan_ready"), true);
+      assertEqual(toolNames(implementationRequests[0]).includes("write_file"), true);
+      assertEqual(commands.join(","), "npm test");
+      assertEqual(
+        result.telemetry?.modelTurns.map((turn) => turn.phase).join(","),
+        "discover,discover,implement,implement,implement",
+      );
+      assertEqual(
+        result.telemetry?.modelTurns.reduce((total, turn) => total + turn.inputTokens, 0),
+        840,
+      );
+      assertEqual(
+        result.telemetry?.modelTurns.reduce((total, turn) => total + turn.outputTokens, 0),
+        150,
+      );
+      assertEqual(result.telemetry?.modelTurns[1]?.toolCalls.join(","), "plan_ready");
     },
   },
   {
@@ -570,7 +634,9 @@ export const agentTests: TestCase[] = [
         classifier: fakeClassifier({ taskType: "change", contexts }),
         tools: [
           fakeReadTool([], (path) =>
-            path === "temp/bug1.txt" ? "Update src/discovery.ts." : "Current implementation",
+            path === "temp/bug1.txt"
+              ? 'type TaskType = "explain" | "plan" | "change"; interface RoutingDecision { route: DiscoveryRoute; } Update src/discovery.ts.'
+              : "async route(question: string): Promise<RoutingDecision> { return currentImplementation; }",
           ),
           fakeWriteTool(writes),
           fakeBashTool([]),
@@ -584,8 +650,30 @@ export const agentTests: TestCase[] = [
       assertEqual(toolNames(requests[2]).includes("write_file"), false);
       assertEqual(toolNames(requests[2]).includes("plan_ready"), true);
       assertEqual(toolNames(requests[3]).includes("write_file"), true);
+      assertEqual(
+        requests[1].messages.some(
+          (message) =>
+            message.role === "system" &&
+            message.content.includes("Discovery scope: src/discovery.ts") &&
+            message.content.includes("TaskType") &&
+            message.content.includes("RoutingDecision"),
+        ),
+        true,
+      );
+      assertEqual(
+        requests[2].messages.some(
+          (message) =>
+            message.role === "system" &&
+            message.content.includes("Scope: src/discovery.ts") &&
+            message.content.includes("route()") &&
+            message.content.includes("avoid broad searches"),
+        ),
+        true,
+      );
       const planContext = contexts.find((context) => context.questions.plan_complete);
       assertEqual(String(planContext?.state.implementationPlan).includes("src/discovery.ts"), true);
+      assertEqual(String(planContext?.state.implementationPlan).includes("checks"), true);
+      assertEqual(String(planContext?.state.implementationPlan).includes("verification"), false);
       assertEqual(planContext?.state.candidateAnswer, undefined);
       assertEqual(
         contexts.some(
@@ -721,6 +809,49 @@ export const agentTests: TestCase[] = [
           (message) =>
             message.role === "system" && message.content.includes("src/discovery.ts"),
         ),
+        true,
+      );
+    },
+  },
+  {
+    name: "accepted no-op plan exits without implementation or false verification claims",
+    run: async () => {
+      const requests: ChatRequest[] = [];
+      const writes: string[] = [];
+      const commands: string[] = [];
+      const contexts: ClassifierContext[] = [];
+      const agent = createAgent({
+        provider: fakeChat(
+          [
+            completion("", [call("read_file", { path: "src/discovery.ts" })]),
+            completion("", [
+              call("plan_ready", { changes: [], checks: ["npm run build"] }),
+            ]),
+          ],
+          requests,
+        ),
+        classifier: fakeClassifier({ taskType: "change", contexts }),
+        tools: [fakeReadTool([]), fakeWriteTool(writes), fakeBashTool(commands)],
+      });
+
+      const result = await quiet(() => agent.run("Fix src/discovery.ts", []));
+
+      assertEqual(result.text.includes("No changes needed"), true);
+      assertEqual(result.text.includes("Suggested checks (not run)"), true);
+      assertEqual(result.text.includes("npm run build"), true);
+      assertEqual(result.blockedReason, undefined);
+      assertEqual(requests.length, 2);
+      assertEqual(writes.length, 0);
+      assertEqual(commands.length, 0);
+      assertEqual(contexts.length, 2);
+      assertEqual(
+        requests[1].messages.some(
+          (message) => message.role === "system" && message.content.includes("changes: []"),
+        ),
+        true,
+      );
+      assertEqual(
+        JSON.stringify(contexts[1]?.questions).includes("already implemented"),
         true,
       );
     },
@@ -928,8 +1059,12 @@ export const agentTests: TestCase[] = [
   },
 ];
 
-function completion(text: string, toolCalls: ToolCall[] = []): Completion {
-  return { text, toolCalls, usage: { inputTokens: 0, outputTokens: 0 } };
+function completion(
+  text: string,
+  toolCalls: ToolCall[] = [],
+  usage: TokenUsage = { inputTokens: 0, outputTokens: 0 },
+): Completion {
+  return { text, toolCalls, usage };
 }
 
 function malformedCompletion(rawText: string): Completion {
@@ -948,7 +1083,7 @@ function call(name: string, args: ToolCall["arguments"]): ToolCall {
 function planReady(files: string[] = ["src/new.ts"]): ToolCall {
   return call("plan_ready", {
     changes: files.map((file) => ({ file, work: [`Update ${file} as requested`] })),
-    verification: ["npm test"],
+    checks: ["npm test"],
   });
 }
 
@@ -968,6 +1103,7 @@ function fakeClassifier(options: FakeClassifierOptions): ClassifierProvider {
   const route = options.route ?? "project";
   const taskType = options.taskType ?? "explain";
   const requiresImplementation = options.requiresImplementation ?? true;
+  const requiresCurrentCode = options.requiresCurrentCode ?? false;
   const assessments = options.assessments ?? [];
   const planAssessments = options.planAssessments ?? [];
   const relevance = options.relevance ?? [];
@@ -993,6 +1129,7 @@ function fakeClassifier(options: FakeClassifierOptions): ClassifierProvider {
             confidence: 1,
           },
           requiresImplementation: bool(requiresImplementation ? 1 : 0),
+          requiresCurrentCode: bool(requiresCurrentCode ? 1 : 0),
         });
       }
       if (context.questions.plan_complete) {

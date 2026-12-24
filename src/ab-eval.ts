@@ -120,7 +120,7 @@ interface ClassifierSnapshot {
   description: string;
   expectedHigh: boolean;
   question: string;
-  taskType?: "explain" | "change";
+  taskType?: "explain" | "plan" | "change";
   candidateAnswer?: string;
   evidence: DiscoveryEvidence[];
 }

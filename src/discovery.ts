@@ -10,12 +10,13 @@ export const EVIDENCE_CHUNK_LIMIT = 2_000;
 const CLASSIFIER_EVIDENCE_LIMIT = 16_000;
 
 export type DiscoveryRoute = "general" | "project" | "unclear";
-export type TaskType = "explain" | "change";
+export type TaskType = "explain" | "plan" | "change";
 
 export interface RoutingDecision {
   route: DiscoveryRoute;
   taskType: TaskType;
-  requiresImplementation: boolean;
+  requiresImplementation: boolean; // File contents are needed.
+  requiresCurrentCode: boolean;    // Existing implementation must be inspected.
 }
 
 export interface DiscoveryEvidence {
@@ -37,7 +38,7 @@ export interface DiscoveryAssessment {
 
 export interface ImplementationPlan {
   changes: Array<{ file: string; work: string[] }>;
-  verification: string[];
+  checks: string[];
 }
 
 export interface PlanAssessment {
@@ -68,9 +69,10 @@ export class DiscoveryGate {
         },
         taskType: {
           type: "choice",
-          instructions: "Choose whether the user wants an explanation or a project modification.",
+          instructions: "Choose whether the user wants an explanation, an implementation plan, or a project modification.",
           criteria: {
             explain: "Explain, inspect, analyze, or answer without changing project files.",
+            plan: "Produce concrete implementation steps without modifying files.",
             change: "Create, edit, fix, implement, test, or otherwise change the project.",
           },
         },
@@ -80,6 +82,14 @@ export class DiscoveryGate {
           criteria: {
             true: "The request requires reading source, configuration, or other file contents.",
             false: "Directory listings or search locations alone can satisfy the request.",
+          },
+        },
+        requiresCurrentCode: {
+          type: "bool",
+          instructions: "Decide whether the existing implementation must be inspected to handle this request.",
+          criteria: {
+            true: "The plan or change targets existing project behavior and current code must be inspected.",
+            false: "The request is conceptual or explicitly document-only planning.",
           },
         },
       },
@@ -93,6 +103,7 @@ export class DiscoveryGate {
       throw new Error("Classifier returned an invalid task type");
     }
     const requiresImplementation = boolAnswer(result, "requiresImplementation") >= 0.5;
+    const requiresCurrentCode = boolAnswer(result, "requiresCurrentCode") >= 0.5;
     const decision = {
       route: routeAnswer.choice,
       taskType: routeAnswer.choice === "general" ? "explain" : taskAnswer.choice,
@@ -100,9 +111,17 @@ export class DiscoveryGate {
         routeAnswer.choice === "general"
           ? false
           : taskAnswer.choice === "change" || requiresImplementation,
+      requiresCurrentCode:
+        routeAnswer.choice === "general"
+          ? false
+          : taskAnswer.choice === "change"
+            ? true
+            : taskAnswer.choice === "plan"
+              ? requiresCurrentCode
+              : false,
     } satisfies RoutingDecision;
     console.log(
-      `[discovery] route=${decision.route} taskType=${decision.taskType} requiresImplementation=${decision.requiresImplementation} confidence=${routeAnswer.confidence}`,
+      `[discovery] route=${decision.route} taskType=${decision.taskType} requiresImplementation=${decision.requiresImplementation} requiresCurrentCode=${decision.requiresCurrentCode} confidence=${routeAnswer.confidence}`,
     );
     return decision;
   }
@@ -153,8 +172,8 @@ export class DiscoveryGate {
           type: "bool",
           instructions: "Judge whether the implementation plan covers the original request.",
           criteria: {
-            true: "Every requested change is mapped to concrete file-level work and the plan includes verification.",
-            false: "Requested work or affected files are missing, or the plan only restates the request.",
+            true: "Every requested change is mapped to concrete file-level work with completion checks, or current evidence shows the request is already implemented and changes is empty with checks.",
+            false: "Requested work or affected files are missing, the plan only restates the request, or a no-op claim is unsupported by current evidence.",
           },
         },
         grounded: {
@@ -391,5 +410,5 @@ function isRoute(value: string): value is DiscoveryRoute {
 }
 
 function isTaskType(value: string): value is TaskType {
-  return value === "explain" || value === "change";
+  return value === "explain" || value === "plan" || value === "change";
 }

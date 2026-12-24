@@ -1,6 +1,6 @@
 # Step 2.5–2.5.2: Evidence-Guided Coding Agent
 
-Status: **implemented**, with Step 3 FR-1 evidence fidelity additions, explicit `plan_ready` transitions with state-dependent exposure, Sarvam-hosted Qwen chat, 53 passing tests, and real Qwen plus Sarvam protocol-stub verification of ranged classifier evidence.
+Status: **implemented**, with Step 3 FR-1 evidence fidelity additions, explicit `plan_ready` transitions with state-dependent exposure, Sarvam-hosted Qwen chat, external Kimi-generated run analysis, 65 passing tests, and real Qwen plus Sarvam protocol-stub verification of ranged classifier evidence.
 
 ## First Principle
 
@@ -19,7 +19,7 @@ DISCOVER: list_files / search_files / read_file
     ↓
 explain → four-score readiness gate
     ↓
-change → plan_ready(changes, verification)
+change → plan_ready(changes, checks)
     ↓
 target coverage + plan completeness + grounding → IMPLEMENT
     ↓
@@ -116,7 +116,7 @@ Change-task discovery ends with an explicit `plan_ready` tool call, not a prose 
     file: string;
     work: string[];
   }>;
-  verification: string[];
+  checks: string[];
 }
 ```
 
@@ -124,16 +124,16 @@ This state-dependent tool exposure reduces premature submissions. The handler in
 
 The tool description instructs the model to call only after reading all required files and when every requested change is covered. On this signal, and only on this signal, the harness evaluates the transition:
 
-1. Validate the plan shape and require at least one file-level change and verification step.
+1. Validate `changes` as an array and require at least one completion check in `checks`. An empty `changes` array represents an evidence-grounded no-op when current code already satisfies the request.
 2. Require successful `read_file` evidence for every implementation target referenced by the request or a successfully read specification file. Normalize paths before coverage checks; failed reads do not satisfy coverage.
 3. Ask Sarvam whether the structured plan is complete and grounded against the original request and selected evidence. Both scores must be at least `0.75`.
-4. If accepted, record the tool result, enter `implement`, and expose mutation tools on the next model turn. If rejected, remain in `discover` and return the unread targets or failed plan dimensions without executing any batched mutation.
+4. For an accepted no-op, return immediately with no files changed and mark suggested checks as not run. For other accepted plans, record the tool result, enter `implement`, and expose mutation tools on the next model turn. If rejected, remain in `discover` and return the unread targets or failed plan dimensions without executing any batched mutation.
 
 The plan is candidate content, not factual evidence. The harness does not run discovery-completion relevance checks after each source read or prose response, and text such as "Steps to Implement Changes" cannot authorize implementation. `edit_file` remains the preferred mutation for existing files, using exact `old_text` and `new_text`; `write_file` is reserved for new files.
 
 ## Modification Completion
 
-Every successful mutation increments `mutationVersion`. A successful `npm test` after that mutation sets `verifiedVersion` to the same value.
+Accepted no-op plans are exempt from mutation and test requirements; their unexecuted checks are reported as suggestions. For actual changes, every successful mutation increments `mutationVersion`, and a successful `npm test` after that mutation sets `verifiedVersion` to the same value.
 
 A change can return a completion claim only when:
 
@@ -163,7 +163,7 @@ The Qwen parser detects unclosed blocks, invalid JSON, and invalid call shapes. 
 
 ## Provider Configuration
 
-`SarvamChatProvider` generates coding responses and tool calls using:
+`SarvamChatProvider` generates discovery, planning, implementation, and verification responses using:
 
 - Model: `qwen38-27b`, overridable with `SARVAM_CHAT_MODEL`
 - Default endpoint: `https://api.sarvam.ai/v2/chat/completions`
@@ -171,7 +171,7 @@ The Qwen parser detects unclosed blocks, invalid JSON, and invalid call shapes. 
 - Reasoning: `none` by default for lower latency
 - Optional endpoint override: `SARVAM_BASE_URL`
 
-`SarvamProvider` classifies with `sarvam-prism` at `https://api.sarvam.ai/v2/systemone`, using the same API key and endpoint override. With the live providers, chat history and tool definitions go to Sarvam Chat Completions; selected recent messages, the current question, candidate answers, implementation plans, and tool excerpts go to Sarvam System One.
+`SarvamProvider` classifies with `sarvam-prism` at `https://api.sarvam.ai/v2/systemone`, using the same API key and endpoint override. Chat history and tool definitions go to Sarvam Chat Completions; selected recent messages, the current question, candidate answers, implementation plans, and tool excerpts go to Sarvam System One.
 
 ## Logging
 
@@ -187,9 +187,11 @@ The CLI exposes:
 - Malformed-call corrections and `@path` expansions.
 - Final acceptance, clarification, continuation, or bounded fallback.
 
+The CLI does not run post-run analysis or write artifacts. Kimi can capture this console output and write paired logs and analysis under `docs/runs/` without another paid model call.
+
 ## Verification
 
-`npm test` reports **53 passed, 0 failed**.
+`npm test` reports **65 passed, 0 failed**.
 
 Local end-to-end runs with real Qwen and a Sarvam protocol stub verified:
 

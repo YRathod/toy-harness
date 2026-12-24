@@ -16,6 +16,7 @@ Current stage: **Step 3 FR-1 implemented; FR-1.1 next**, using Sarvam-hosted **Q
 - **BUG-001 (open) — Planning evidence:** [documentation alone produced a false-positive implementation plan](bugs/BUG-001-docs-only-implementation-plan.md).
 - **Experiment 1 (pending) — Classifier calibration:** [concept-specific historical priors](experiments/exp1-pending.md).
 - **Experiment 2 (pending) — Evidence fidelity:** [semantic handoff with concepts, paths, and symbols](experiments/exp2-pending.md).
+- **Feature (implemented) — Post-run analysis:** [opt-in deterministic summaries and blocker 5-whys](features/post-run-analysis.md).
 - **Step 3 (active) — Reliability and safety:** [concise candidates, evidence fidelity, finish reasons, approvals, and global budgets](steps/step3.md).
 - **Step 4 — Context:** truncate tool output, compact history, and track usage.
 - **Step 5 — Phases:** give independent subtasks fresh contexts and short handoffs.

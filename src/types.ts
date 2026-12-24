@@ -44,6 +44,17 @@ export interface Completion {
   };
 }
 
+export interface ModelTurnUsage {
+  phase: "discover" | "implement" | "clarify";
+  inputTokens: number;
+  outputTokens: number;
+  toolCalls: string[];
+}
+
+export interface RunTelemetry {
+  modelTurns: ModelTurnUsage[];
+}
+
 export interface ChatProvider {
   complete(messages: ChatMessage[], options?: CompleteOptions): Promise<Completion>;
 }

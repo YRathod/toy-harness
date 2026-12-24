@@ -6,8 +6,10 @@ import { SarvamProvider } from "./sarvam-provider.js";
 import { createCodingTools } from "./tools.js";
 import type { ChatMessage } from "./types.js";
 
+const provider = new SarvamChatProvider();
+let terminal: ReturnType<typeof createInterface> | undefined;
 const agent = createAgent({
-  provider: new SarvamChatProvider(),
+  provider,
   classifier: new SarvamProvider(),
   tools: createCodingTools(process.cwd()),
 });
@@ -30,23 +32,25 @@ async function ask(input: string): Promise<boolean> {
   }
   const result = await agent.run(expanded.text, messages);
   messages = result.messages;
-  console.log(`\nsarvam> ${result.text}`);
+  console.log(`\nassistant> ${result.text}`);
   return true;
 }
 
-const prompt = process.argv.slice(2).join(" ").trim();
+const prompt = process.argv.slice(2).filter((argument) => argument !== "--analyze").join(" ").trim();
 if (prompt) {
   await ask(prompt);
 } else if (process.stdin.isTTY) {
-  const terminal = createInterface({ input: process.stdin, output: process.stdout });
+  terminal = createInterface({ input: process.stdin, output: process.stdout });
   console.log("Step 2.5.2: bounded discovery, implementation evidence, and @path prompts enabled. Type /exit to quit.");
 
+  const interactiveTerminal = terminal;
   while (true) {
-    const input = (await terminal.question("\nyou> ")).trim();
+    const input = (await interactiveTerminal.question("\nyou> ")).trim();
     if (!(await ask(input))) break;
   }
 
-  terminal.close();
+  interactiveTerminal.close();
+  terminal = undefined;
 } else {
   const chunks: Buffer[] = [];
   for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk));

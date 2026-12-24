@@ -14,12 +14,14 @@ import type {
   ClassifierBoolQuestion,
   ClassifierProvider,
   Completion,
+  RunTelemetry,
   ToolCall,
   ToolSpec,
 } from "./types.js";
 
 interface AgentOptions {
   provider: ChatProvider;
+  implementationProvider?: ChatProvider;
   classifier: ClassifierProvider;
   tools: ToolDefinition[];
   maxDiscoveryAttempts?: number;
@@ -30,6 +32,8 @@ interface AgentOptions {
 export interface AgentResult {
   text: string;
   messages: ChatMessage[];
+  blockedReason?: string;
+  telemetry?: RunTelemetry;
 }
 
 type Phase = "discover" | "implement";
@@ -39,13 +43,13 @@ const PLAN_READY_TOOL: ToolSpec = {
   function: {
     name: "plan_ready",
     description:
-      "Submit the completed discovery plan and request entry into implementation for a change task. Call only after reading all required files and when the plan covers every requested change. The harness validates the plan against collected evidence before enabling edit tools.",
+      "Submit the completed discovery plan. For change tasks, this requests entry into implementation, or completes immediately with changes=[] when current code already satisfies the request. For plan tasks, this finalizes the read-only implementation plan. Call only after reading all required files and when the plan covers every requested change. The harness validates the plan against collected evidence.",
     parameters: {
       type: "object",
       properties: {
         changes: {
           type: "array",
-          description: "One entry for every file to modify.",
+          description: "One entry for every file to modify; use [] when current code already satisfies the request.",
           items: {
             type: "object",
             properties: {
@@ -59,19 +63,20 @@ const PLAN_READY_TOOL: ToolSpec = {
             required: ["file", "work"],
           },
         },
-        verification: {
+        checks: {
           type: "array",
           description: "Commands or checks proving completion",
           items: { type: "string" },
         },
       },
-      required: ["changes", "verification"],
+      required: ["changes", "checks"],
     },
   },
 };
 
 export function createAgent({
   provider,
+  implementationProvider = provider,
   classifier,
   tools,
   maxDiscoveryAttempts = 2,
@@ -82,10 +87,22 @@ export function createAgent({
   const discovery = new DiscoveryGate(classifier, undefined, undefined, relevanceQuestion);
 
   async function run(input: string, history: ChatMessage[]): Promise<AgentResult> {
+    const telemetry: RunTelemetry = { modelTurns: [] };
+    const result = await execute(input, history, telemetry);
+    return { ...result, telemetry };
+  }
+
+  async function execute(
+    input: string,
+    history: ChatMessage[],
+    telemetry: RunTelemetry,
+  ): Promise<AgentResult> {
     const messages: ChatMessage[] = [...history, { role: "user", content: input }];
     const evidence: DiscoveryEvidence[] = [];
     const attemptedCalls = new Set<string>();
     const requiredTargets = new Set(extractImplementationTargets(input));
+    const scopeSymbols = new Set<string>();
+    let requirementText = input;
     const routing = await discovery.route(input, history);
 
     if (routing.route === "unclear") {
@@ -93,9 +110,10 @@ export function createAgent({
         messages,
         "The request is ambiguous. Ask one concise question that resolves the missing user intent.",
         maxDiscoveryAttempts,
+        telemetry,
       );
     }
-    if (routing.taskType === "change") {
+    if (routing.taskType === "change" || (routing.taskType === "plan" && routing.requiresCurrentCode)) {
       messages.push({ role: "system", content: discoveryInstruction() });
     }
 
@@ -108,18 +126,22 @@ export function createAgent({
 
     while (true) {
       const planReadyAvailable =
-        routing.taskType === "change" &&
+        (routing.taskType === "change" ||
+          (routing.taskType === "plan" && routing.requiresCurrentCode)) &&
         phase === "discover" &&
         canExposePlanReady(evidence, requiredTargets);
       if (planReadyAvailable !== planReadyWasAvailable) {
         if (planReadyAvailable) {
           console.log("[discovery] plan_ready=available");
-          messages.push({ role: "system", content: planReadyInstruction() });
+          messages.push({
+            role: "system",
+            content: planReadyInstruction(requiredTargets, scopeSymbols, routing.taskType),
+          });
         }
         planReadyWasAvailable = planReadyAvailable;
       }
 
-      const completion = await complete(messages, phase, planReadyAvailable);
+      const completion = await complete(messages, phase, planReadyAvailable, telemetry);
 
       if (completion.malformed) {
         messages.push({ role: "assistant", content: completion.malformed.rawText });
@@ -145,7 +167,13 @@ export function createAgent({
       if (completion.toolCalls.some((call) => call.name === "plan_ready")) {
         const transition = await handlePlanReady(completion);
         if (transition.result) return transition.result;
-        if (transition.accepted) phase = "implement";
+        if (transition.accepted) {
+          if (routing.taskType === "plan") {
+            console.log("[discovery] status=plan_complete");
+            return { text: completion.text, messages };
+          }
+          phase = "implement";
+        }
         continue;
       }
 
@@ -165,6 +193,8 @@ export function createAgent({
 
         if (routing.taskType === "change" && phase === "discover") {
           console.log("[discovery] status=awaiting_plan_ready");
+        } else if (routing.taskType === "plan" && routing.requiresCurrentCode && phase === "discover") {
+          console.log("[discovery] status=awaiting_plan_ready");
         } else if (canAssess) {
           assessment = await discovery.assess(
             input,
@@ -180,11 +210,12 @@ export function createAgent({
               messages,
               "The collected evidence cannot resolve the user's intent. Ask one concise clarifying question.",
               maxDiscoveryAttempts,
+              telemetry,
             );
           }
 
           if (discovery.accepts(assessment)) {
-            if (routing.taskType === "explain") {
+            if (routing.taskType === "explain" || routing.taskType === "plan") {
               console.log("[discovery] status=answer");
               return { text: completion.text, messages };
             }
@@ -214,7 +245,9 @@ export function createAgent({
           `[discovery] status=${phase === "implement" ? "implement_more" : "inspect_more"} attempt=${candidateAttempts}`,
         );
         const unreadTargets =
-          routing.taskType === "change" && phase === "discover"
+          (routing.taskType === "change" ||
+            (routing.taskType === "plan" && routing.requiresCurrentCode)) &&
+          phase === "discover"
             ? unreadRequiredTargets(evidence, requiredTargets)
             : [];
         messages.push({
@@ -224,7 +257,7 @@ export function createAgent({
               ? `The change is not complete. Mutation version: ${mutationVersion}; verified version: ${verifiedVersion}. Use edit_file with exact old_text and new_text for existing files; use write_file only for new files. Run npm test after the final mutation and do not claim success without current verification.`
               : unreadTargets.length > 0
                 ? targetInspectionInstruction(unreadTargets)
-                : routing.taskType === "change"
+                : routing.taskType === "change" || (routing.taskType === "plan" && routing.requiresCurrentCode)
                   ? planReadyAvailable
                     ? "Continue discovery as needed. When your structured plan covers every requested change, call plan_ready as the only tool call; do not announce readiness in prose."
                     : "Continue discovery with the read tools. plan_ready becomes available after relevant source evidence and all required target reads are present."
@@ -289,11 +322,24 @@ export function createAgent({
         if (kind === "mutation") mutationVersion += 1;
         if (kind === "verification") verifiedVersion = mutationVersion;
         evidence.push(createEvidence(call, result, "success", mutationVersion, kind));
-        if (call.name === "read_file" && isSpecificationFile(String(call.arguments.path))) {
-          const previousTargetCount = requiredTargets.size;
-          for (const target of extractImplementationTargets(result)) requiredTargets.add(target);
-          if (requiredTargets.size > previousTargetCount) {
-            console.log(`[discovery] requiredTargets=${[...requiredTargets].join(",")}`);
+        if (call.name === "read_file") {
+          const specification = isSpecificationFile(String(call.arguments.path));
+          if (specification) {
+            requirementText += `\n${result}`;
+            const previousTargetCount = requiredTargets.size;
+            for (const target of extractImplementationTargets(result)) requiredTargets.add(target);
+            if (requiredTargets.size > previousTargetCount) {
+              console.log(`[discovery] requiredTargets=${[...requiredTargets].join(",")}`);
+            }
+          }
+          for (const symbol of extractRelevantSymbols(requirementText, result)) {
+            scopeSymbols.add(symbol);
+          }
+          if (specification) {
+            messages.push({
+              role: "system",
+              content: scopedDiscoveryInstruction(requiredTargets, scopeSymbols),
+            });
           }
         }
         candidateAttempts = 0;
@@ -330,11 +376,16 @@ export function createAgent({
 
       let result = "Error: Plan not ready";
       let accepted = false;
+      let noOpPlan: ImplementationPlan | undefined;
       const overDiscoveryLimit = phase === "discover" && discoverySteps > maxDiscoverySteps;
 
       if (overDiscoveryLimit) {
         result = "Error: Discovery step limit reached";
-      } else if (routing.taskType !== "change" || phase !== "discover") {
+      } else if (
+          (routing.taskType !== "change" &&
+            !(routing.taskType === "plan" && routing.requiresCurrentCode)) ||
+          phase !== "discover"
+        ) {
         result = `Error: Tool plan_ready is unavailable during ${phase} phase`;
       } else if (completion.toolCalls.length !== 1) {
         result = "Error: plan_ready must be the only tool call in its turn; no calls were executed";
@@ -364,8 +415,17 @@ export function createAgent({
             if (discovery.acceptsPlan(assessment)) {
               accepted = true;
               candidateAttempts = 0;
-              logPhaseTransition("implement");
-              result = "Plan accepted. Entering implement phase.";
+              if (routing.taskType === "plan") {
+                console.log("[discovery] plan_ready=accepted taskType=plan");
+                result = "Plan accepted. The implementation plan is complete.";
+              } else if (plan.changes.length === 0) {
+                noOpPlan = plan;
+                console.log("[discovery] plan_ready=accepted no_op=true");
+                result = "Plan accepted. Current code already satisfies the request; no changes are needed.";
+              } else {
+                logPhaseTransition("implement");
+                result = "Plan accepted. Entering implement phase.";
+              }
             } else {
               result = `Error: Plan not ready. plan_complete=${assessment.planComplete}; grounded=${assessment.grounded}. Revise the plan using the collected evidence and call plan_ready again.`;
             }
@@ -380,7 +440,12 @@ export function createAgent({
         name: call.name,
         content: result,
       });
-      if (accepted) messages.push({ role: "system", content: implementationInstruction() });
+      if (noOpPlan) {
+        const text = noOpCompletion(noOpPlan.checks);
+        messages.push({ role: "assistant", content: text });
+        return { accepted: true, result: { text, messages } };
+      }
+      if (accepted && routing.taskType === "change") messages.push({ role: "system", content: implementationInstruction() });
       if (overDiscoveryLimit) {
         return {
           accepted: false,
@@ -404,6 +469,7 @@ export function createAgent({
     messages: ChatMessage[],
     phase: Phase | "none",
     planReadyAvailable = false,
+    telemetry?: RunTelemetry,
   ): Promise<Completion> {
     const availableTools =
       phase === "none"
@@ -418,12 +484,19 @@ export function createAgent({
             ...(planReadyAvailable ? [PLAN_READY_TOOL] : []),
           ];
     console.log(
-      `\n[harness → model] phase=${phase} tools=${availableTools?.map((spec) => spec.function.name).join(",") ?? "none"}\n${JSON.stringify(messages, null, 2)}`,
+      `\n[harness → model] phase=${phase} provider=${phase === "implement" ? "implementation" : "discovery"} tools=${availableTools?.map((spec) => spec.function.name).join(",") ?? "none"}\n${JSON.stringify(messages, null, 2)}`,
     );
-    const completion = await provider.complete(
+    const activeProvider = phase === "implement" ? implementationProvider : provider;
+    const completion = await activeProvider.complete(
       messages,
       availableTools ? { tools: availableTools } : {},
     );
+    telemetry?.modelTurns.push({
+      phase: phase === "none" ? "clarify" : phase,
+      inputTokens: completion.usage.inputTokens,
+      outputTokens: completion.usage.outputTokens,
+      toolCalls: completion.toolCalls.map((call) => call.name),
+    });
     console.log(`\n[model → harness]\n${JSON.stringify(completion, null, 2)}`);
     return completion;
   }
@@ -432,11 +505,12 @@ export function createAgent({
     messages: ChatMessage[],
     instruction: string,
     maxAttempts: number,
+    telemetry: RunTelemetry,
   ): Promise<AgentResult> {
     messages.push({ role: "system", content: instruction });
 
     for (let attempt = 0; attempt <= maxAttempts; attempt += 1) {
-      const completion = await complete(messages, "none");
+      const completion = await complete(messages, "none", false, telemetry);
       if (completion.malformed) {
         messages.push({ role: "assistant", content: completion.malformed.rawText });
         messages.push({
@@ -469,8 +543,8 @@ const SOURCE_PATH_PATTERN =
   /\b(?:[A-Za-z0-9_.-]+[\\/])+[A-Za-z0-9_.-]+\.(?:ts|tsx|js|jsx|mts|cts|mjs|cjs|py|rb|go|rs|java|kt|kts|cs|cpp|cc|cxx|c|h|hpp|php|swift|scala|vue|svelte)\b/gi;
 
 function parseImplementationPlan(args: ToolCall["arguments"]): ImplementationPlan {
-  if (!Array.isArray(args.changes) || args.changes.length === 0) {
-    throw new Error("plan_ready changes must contain at least one file-level change");
+  if (!Array.isArray(args.changes)) {
+    throw new Error("plan_ready changes must be an array; use [] when no changes are needed");
   }
   const changes = args.changes.map((value) => {
     if (!isRecord(value) || typeof value.file !== "string" || value.file.trim().length === 0) {
@@ -483,7 +557,7 @@ function parseImplementationPlan(args: ToolCall["arguments"]): ImplementationPla
   });
   return {
     changes,
-    verification: requiredStringList(args.verification, "plan_ready verification"),
+    checks: requiredStringList(args.checks, "plan_ready checks"),
   };
 }
 
@@ -522,6 +596,22 @@ function unreadRequiredTargets(
       .map((item) => normalizePath(item.target)),
   );
   return [...requiredTargets].filter((target) => !readTargets.has(normalizePath(target)));
+}
+
+function extractRelevantSymbols(requirement: string, source: string): string[] {
+  const normalizedRequirement = requirement.toLowerCase();
+  const symbols = new Set<string>();
+  const declarations = [
+    /\b(?:interface|type|class)\s+([A-Za-z_]\w*)/g,
+    /\basync\s+([A-Za-z_]\w*)\s*\(/g,
+  ];
+  for (const pattern of declarations) {
+    for (const match of source.matchAll(pattern)) {
+      const name = match[1];
+      if (name && normalizedRequirement.includes(name.toLowerCase())) symbols.add(name);
+    }
+  }
+  return [...symbols].map((name) => (source.includes(`async ${name}(`) ? `${name}()` : name));
 }
 
 function extractImplementationTargets(text: string): string[] {
@@ -636,11 +726,39 @@ function discoveryCallKey(call: ToolCall): string {
 }
 
 function discoveryInstruction(): string {
-  return "Inspect the request and current implementation with the available read tools. A structured plan-submission tool becomes available only after relevant source evidence and all required target reads are present. Do not announce implementation readiness in prose.";
+  return "Inspect the request and current implementation with the available read tools. Read explicitly named files directly and avoid broad listing or searches when the target is known. A structured plan-submission tool becomes available only after relevant source evidence and all required target reads are present. Do not announce implementation readiness in prose.";
 }
 
-function planReadyInstruction(): string {
-  return "Required target evidence is available and plan_ready is now enabled. When your plan covers every requested change, call it with every file to modify, its required changes, and verification steps as the only tool call in that turn. If accepted, use edit_file with exact old_text and new_text on the next turn. If rejected, continue discovery or revise the plan using the feedback.";
+function scopedDiscoveryInstruction(
+  requiredTargets: Iterable<string>,
+  symbols: Iterable<string>,
+): string {
+  const targets = [...requiredTargets];
+  const symbolList = [...symbols];
+  return `Discovery scope: ${targets.length > 0 ? targets.join(", ") : "relevant implementation files"}. Candidate symbols to verify or locate: ${symbolList.length > 0 ? symbolList.join(", ") : "requested types and methods"}. Keep inspection within this scope unless a specific dependency is missing. Do not search unrelated provider or network implementation.`;
+}
+
+function planReadyInstruction(
+  requiredTargets: Iterable<string>,
+  symbols: Iterable<string>,
+  taskType: TaskType,
+): string {
+  const targetList = [...requiredTargets].join(", ") || "required implementation files";
+  const symbolList = [...symbols].join(", ") || "requested types and methods";
+  const acceptedMessage =
+    taskType === "plan"
+      ? "If accepted, the plan is complete and will be returned as the final answer."
+      : "If accepted with changes, use edit_file with exact old_text and new_text next turn; an accepted no-op completes immediately.";
+  // The previous prompt allowed broad searches after target coverage; fallback is now targeted.
+  return `All required targets are read and plan_ready is enabled. Scope: ${targetList}. Relevant symbols: ${symbolList}. If current evidence shows the request is already implemented, call plan_ready now with changes: [] and checks; do not invent edits or inspect further. Otherwise, once your plan covers every requested change, call it next with each file, required work, and a checks array of completion commands as the only tool call. Inspect only specifically named missing evidence within this scope; avoid broad searches. ${acceptedMessage} If rejected, revise the plan or inspect named gaps using the feedback.`;
+}
+
+function noOpCompletion(checks: string[]): string {
+  return [
+    "No changes needed; the collected current-code evidence supports that the request is already implemented.",
+    "Suggested checks (not run):",
+    ...checks.map((check) => `- ${check}`),
+  ].join("\n");
 }
 
 function implementationInstruction(): string {
@@ -670,7 +788,7 @@ function unresolved(
   console.log(`[discovery] status=limit_reached reason=${reason}`);
   messages.push({ role: "system", content: `Execution stopped: ${reason}` });
   messages.push({ role: "assistant", content: text });
-  return { text, messages };
+  return { text, messages, blockedReason: reason };
 }
 
 function appendAssistant(messages: ChatMessage[], completion: Completion): void {

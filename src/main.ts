@@ -2,6 +2,8 @@ import { agentTests } from "./agent-tests.js";
 import { assertEqual, runTests, type TestCase } from "./harness.js";
 import { promptTests } from "./prompt-tests.js";
 import { providerTests } from "./provider-tests.js";
+import { runAnalysisTests } from "./run-analysis-tests.js";
+import { runLogTests } from "./run-log-tests.js";
 import { sarvamChatProviderTests } from "./sarvam-chat-provider-tests.js";
 import { SarvamProvider } from "./sarvam-provider.js";
 import { toolTests } from "./tools-tests.js";
@@ -38,6 +40,8 @@ const tests: TestCase[] = [
   ...agentTests,
   ...toolTests,
   ...providerTests,
+  ...runAnalysisTests,
+  ...runLogTests,
   ...sarvamChatProviderTests,
   ...promptTests,
   {
