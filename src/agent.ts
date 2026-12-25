@@ -7,6 +7,7 @@ import {
   type ImplementationPlan,
   type TaskType,
 } from "./discovery.js";
+import { logRunEvent } from "./run-log.js";
 import type { ToolDefinition } from "./tools.js";
 import type {
   ChatMessage,
@@ -37,6 +38,9 @@ export interface AgentResult {
 }
 
 type Phase = "discover" | "implement";
+interface RunLogCursor {
+  messageCount: number;
+}
 const DISCOVERY_TOOLS = new Set(["list_files", "search_files", "read_file"]);
 const PLAN_READY_TOOL: ToolSpec = {
   type: "function",
@@ -103,6 +107,7 @@ export function createAgent({
     const requiredTargets = new Set(extractImplementationTargets(input));
     const scopeSymbols = new Set<string>();
     let requirementText = input;
+    const logCursor: RunLogCursor = { messageCount: 0 };
     const routing = await discovery.route(input, history);
 
     if (routing.route === "unclear") {
@@ -111,6 +116,7 @@ export function createAgent({
         "The request is ambiguous. Ask one concise question that resolves the missing user intent.",
         maxDiscoveryAttempts,
         telemetry,
+        logCursor,
       );
     }
     if (routing.taskType === "change" || (routing.taskType === "plan" && routing.requiresCurrentCode)) {
@@ -141,7 +147,7 @@ export function createAgent({
         planReadyWasAvailable = planReadyAvailable;
       }
 
-      const completion = await complete(messages, phase, planReadyAvailable, telemetry);
+      const completion = await complete(messages, phase, planReadyAvailable, telemetry, logCursor);
 
       if (completion.malformed) {
         messages.push({ role: "assistant", content: completion.malformed.rawText });
@@ -211,6 +217,7 @@ export function createAgent({
               "The collected evidence cannot resolve the user's intent. Ask one concise clarifying question.",
               maxDiscoveryAttempts,
               telemetry,
+              logCursor,
             );
           }
 
@@ -269,7 +276,7 @@ export function createAgent({
       let discoveryLimitRejected = false;
 
       for (const call of completion.toolCalls) {
-        console.log(`\n[harness → ${call.name}]\n${JSON.stringify(call.arguments, null, 2)}`);
+        logRunEvent("tool_call", { id: call.id, name: call.name, arguments: call.arguments });
         let result: string;
         let succeeded = false;
         let executed = false;
@@ -302,7 +309,7 @@ export function createAgent({
           result = `Error: ${error instanceof Error ? error.message : String(error)}`;
         }
 
-        console.log(`\n[${call.name} → harness]\n${result}`);
+        logRunEvent("tool_result", { id: call.id, name: call.name, content: result });
         messages.push({
           role: "tool",
           tool_call_id: call.id,
@@ -368,7 +375,7 @@ export function createAgent({
       const call = completion.toolCalls.find((candidate) => candidate.name === "plan_ready");
       if (!call) return { accepted: false };
 
-      console.log(`\n[harness → plan_ready]\n${JSON.stringify(call.arguments, null, 2)}`);
+      logRunEvent("tool_call", { id: call.id, name: call.name, arguments: call.arguments });
       if (phase === "discover") {
         discoverySteps += 1;
         console.log(`[discovery] step=${discoverySteps}/${maxDiscoverySteps}`);
@@ -433,7 +440,7 @@ export function createAgent({
         }
       }
 
-      console.log(`\n[plan_ready → harness]\n${result}`);
+      logRunEvent("tool_result", { id: call.id, name: call.name, content: result });
       messages.push({
         role: "tool",
         tool_call_id: call.id,
@@ -468,8 +475,9 @@ export function createAgent({
   async function complete(
     messages: ChatMessage[],
     phase: Phase | "none",
-    planReadyAvailable = false,
-    telemetry?: RunTelemetry,
+    planReadyAvailable: boolean,
+    telemetry: RunTelemetry,
+    logCursor: RunLogCursor,
   ): Promise<Completion> {
     const availableTools =
       phase === "none"
@@ -483,21 +491,24 @@ export function createAgent({
               .map((definition) => definition.spec),
             ...(planReadyAvailable ? [PLAN_READY_TOOL] : []),
           ];
-    console.log(
-      `\n[harness → model] phase=${phase} provider=${phase === "implement" ? "implementation" : "discovery"} tools=${availableTools?.map((spec) => spec.function.name).join(",") ?? "none"}\n${JSON.stringify(messages, null, 2)}`,
-    );
+    logNewMessages(messages, logCursor);
+    logRunEvent("model_request", {
+      phase,
+      provider: phase === "implement" ? "implementation" : "discovery",
+      tools: availableTools?.map((spec) => spec.function.name) ?? [],
+    });
     const activeProvider = phase === "implement" ? implementationProvider : provider;
     const completion = await activeProvider.complete(
       messages,
       availableTools ? { tools: availableTools } : {},
     );
-    telemetry?.modelTurns.push({
+    telemetry.modelTurns.push({
       phase: phase === "none" ? "clarify" : phase,
       inputTokens: completion.usage.inputTokens,
       outputTokens: completion.usage.outputTokens,
       toolCalls: completion.toolCalls.map((call) => call.name),
     });
-    console.log(`\n[model → harness]\n${JSON.stringify(completion, null, 2)}`);
+    logRunEvent("model_response", { completion });
     return completion;
   }
 
@@ -506,11 +517,12 @@ export function createAgent({
     instruction: string,
     maxAttempts: number,
     telemetry: RunTelemetry,
+    logCursor: RunLogCursor,
   ): Promise<AgentResult> {
     messages.push({ role: "system", content: instruction });
 
     for (let attempt = 0; attempt <= maxAttempts; attempt += 1) {
-      const completion = await complete(messages, "none", false, telemetry);
+      const completion = await complete(messages, "none", false, telemetry, logCursor);
       if (completion.malformed) {
         messages.push({ role: "assistant", content: completion.malformed.rawText });
         messages.push({
@@ -789,6 +801,15 @@ function unresolved(
   messages.push({ role: "system", content: `Execution stopped: ${reason}` });
   messages.push({ role: "assistant", content: text });
   return { text, messages, blockedReason: reason };
+}
+
+function logNewMessages(messages: ChatMessage[], cursor: RunLogCursor): void {
+  for (const message of messages.slice(cursor.messageCount)) {
+    if (message.role === "system" || message.role === "user") {
+      logRunEvent("message", { message });
+    }
+  }
+  cursor.messageCount = messages.length;
 }
 
 function appendAssistant(messages: ChatMessage[], completion: Completion): void {

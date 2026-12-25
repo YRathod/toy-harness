@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assertEqual, type TestCase } from "./harness.js";
-import { captureRunLog, writeRunLog } from "./run-log.js";
+import { captureRunLog, logRunEvent, writeRunLog } from "./run-log.js";
 
 export const runLogTests: TestCase[] = [
   {
@@ -29,6 +29,27 @@ export const runLogTests: TestCase[] = [
         console.log = original;
         await rm(directory, { recursive: true, force: true });
       }
+    },
+  },
+  {
+    name: "run events stay on one JSON line with multiline content escaped",
+    run: () => {
+      const original = console.log;
+      let output = "";
+      console.log = (...args: unknown[]) => {
+        output += `${args.join(" ")}\n`;
+      };
+      try {
+        logRunEvent("tool_result", { name: "read_file", content: "first\nsecond" });
+      } finally {
+        console.log = original;
+      }
+      const line = output.trimEnd();
+      assertEqual(line.includes("\n"), false);
+      const event = JSON.parse(line) as { type?: unknown; name?: unknown; content?: unknown };
+      assertEqual(event.type, "tool_result");
+      assertEqual(event.name, "read_file");
+      assertEqual(event.content, "first\nsecond");
     },
   },
   {

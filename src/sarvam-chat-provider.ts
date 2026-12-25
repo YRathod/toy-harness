@@ -30,7 +30,7 @@ export class SarvamChatProvider implements ChatProvider {
       options.baseUrl ?? process.env.SARVAM_BASE_URL ?? "https://api.sarvam.ai/v2"
     ).replace(/\/+$/, "");
     this.model = options.model ?? process.env.SARVAM_CHAT_MODEL ?? "qwen38-27b";
-    this.reasoningEffort = options.reasoningEffort ?? "none";
+    this.reasoningEffort = options.reasoningEffort ?? "high";
     this.fetchImpl = options.fetch ?? fetch;
   }
 
@@ -91,8 +91,11 @@ function parseChatCompletion(value: unknown): Completion {
   if (!isRecord(choice.message)) throw new Error("Sarvam chat returned an invalid message");
   const message = choice.message;
   const content = typeof message.content === "string" ? message.content : "";
+  const thinking = parseThinking(message);
   const parsed = parseCompletion(content);
-  if (parsed.malformed) return { ...parsed, usage: { inputTokens: 0, outputTokens: 0 } };
+  if (parsed.malformed) {
+    return { ...parsed, ...thinking, usage: { inputTokens: 0, outputTokens: 0 } };
+  }
 
   const nativeCalls: ToolCall[] = [];
   if (message.tool_calls !== undefined) {
@@ -122,11 +125,20 @@ function parseChatCompletion(value: unknown): Completion {
   return {
     text: parsed.text,
     toolCalls: [...parsed.toolCalls, ...nativeCalls],
+    ...thinking,
     usage: {
       inputTokens: tokenCount(usage.prompt_tokens),
       outputTokens: tokenCount(usage.completion_tokens),
     },
   };
+}
+
+function parseThinking(message: JsonObject): Pick<Completion, "thinking" | "thinkingSignature"> {
+  for (const field of ["reasoning_content", "reasoning", "reasoning_text"]) {
+    const value = message[field];
+    if (typeof value === "string") return { thinking: value, thinkingSignature: field };
+  }
+  return {};
 }
 
 function malformedCompletion(value: unknown, message: string): Completion {

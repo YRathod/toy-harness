@@ -1,6 +1,10 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
+export function logRunEvent(type: string, details: Record<string, unknown>): void {
+  console.log(JSON.stringify({ type, ...details }));
+}
+
 export async function captureRunLog<T>(
   action: () => Promise<T>,
   capture: (content: string) => void,

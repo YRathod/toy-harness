@@ -24,6 +24,7 @@ export const sarvamChatProviderTests: TestCase[] = [
               message: {
                 role: "assistant",
                 content: null,
+                reasoning: "Inspect the target first.",
                 tool_calls: [
                   {
                     id: "call-native-1",
@@ -72,7 +73,7 @@ export const sarvamChatProviderTests: TestCase[] = [
       assertEqual(requestHeaders?.get("api-subscription-key"), "test-key");
       assertEqual(requestBody.model, "qwen38-27b");
       assertEqual(requestBody.max_tokens, 1024);
-      assertEqual(requestBody.reasoning_effort, "none");
+      assertEqual(requestBody.reasoning_effort, "high");
       const previousCall = requestBody.messages?.[0]?.tool_calls;
       assertEqual(Array.isArray(previousCall), true);
       const serialized = Array.isArray(previousCall) ? previousCall[0] : undefined;
@@ -80,6 +81,8 @@ export const sarvamChatProviderTests: TestCase[] = [
       const fn = serialized?.function as { name?: unknown; arguments?: unknown } | undefined;
       assertEqual(fn?.name, "search_files");
       assertEqual(fn?.arguments, '{"query":"registry","path":"src"}');
+      assertEqual(result.thinking, "Inspect the target first.");
+      assertEqual(result.thinkingSignature, "reasoning");
       assertEqual(result.toolCalls.length, 1);
       assertEqual(result.toolCalls[0]?.id, "call-native-1");
       assertEqual(result.toolCalls[0]?.name, "read_file");

@@ -38,6 +38,8 @@ export interface Completion {
   text: string;
   toolCalls: ToolCall[];
   usage: TokenUsage;
+  thinking?: string;
+  thinkingSignature?: string;
   malformed?: {
     message: string;
     rawText: string;
